@@ -1,0 +1,293 @@
+<!doctype html>
+<html lang="fr">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Suivi vocal Vexa</title>
+<style>
+:root{color-scheme:dark;font-family:system-ui,sans-serif;background:#12151b;color:#f0f3f7}
+body{max-width:47rem;margin:3rem auto;padding:0 1.25rem}
+h1{font-size:2rem;margin:.4rem 0 1.3rem}h2{font-size:1.05rem;margin:0 0 .8rem}
+section{background:#1b212b;border:1px solid #343d4b;border-radius:.8rem;padding:1rem 1.2rem;margin:1rem 0}
+#state{color:#9de5c2;font-size:1.25rem;font-weight:650}small,p{color:#bec7d3}
+ul{padding-left:1.2rem;margin:.4rem 0}li{margin:.45rem 0;overflow-wrap:anywhere}
+textarea{display:block;width:100%;box-sizing:border-box;background:#12151b;color:#f0f3f7;border:1px solid #556175;border-radius:.5rem;padding:.7rem;font:inherit}
+select{max-width:100%;background:#12151b;color:#f0f3f7;border:1px solid #556175;border-radius:.5rem;padding:.6rem;font:inherit}
+.provider-row{display:flex;align-items:center;gap:.55rem;flex-wrap:wrap;margin-top:.65rem}
+.provider-row button{margin:0}
+button{margin-top:.7rem;background:#9de5c2;color:#12251e;border:0;border-radius:.5rem;padding:.65rem 1rem;font:inherit;font-weight:650;cursor:pointer}button:disabled{opacity:.5;cursor:default}
+.use-cases{display:flex;flex-wrap:wrap;gap:.55rem;margin-top:.8rem}
+.use-cases button{margin:0}
+.feedback{min-height:1.4rem;margin:.6rem 0 0}
+.dialog-log{display:flex;flex-direction:column;gap:.55rem;max-height:18rem;overflow:auto;padding:.2rem;margin:.8rem 0;list-style:none}
+.dialog-log li{max-width:85%;margin:0;padding:.65rem .8rem;border-radius:.65rem;background:#252e3b}
+.dialog-log li[data-role="user"]{align-self:flex-end;background:#214138}
+.dialog-log li[data-role="james"]{align-self:flex-start}
+.dialog-log strong{display:block;margin-bottom:.2rem;font-size:.82rem;color:#bfcbd9}
+.dialog-actions{display:flex;gap:.5rem;flex-wrap:wrap}
+.dialog-actions button:last-child{background:transparent;color:#f0f3f7;border:1px solid #556175}
+</style>
+<main>
+<h1>Suivi vocal Vexa</h1>
+<section><h2>État du bot Teams</h2><div id="state" role="status">Connexion…</div><p id="hint"></p></section>
+<section>
+<h2>Transcription</h2>
+<p id="stt-current" role="status"></p>
+<form id="stt-form">
+<label for="stt-provider">Moteur à la prochaine connexion</label>
+<div class="provider-row">
+<select id="stt-provider" disabled>
+<option value="elevenlabs_realtime">ElevenLabs Scribe v2 Realtime</option>
+<option value="whisper_local">Whisper local</option>
+</select>
+<button id="stt-save" type="submit" disabled>Enregistrer</button>
+</div>
+<p class="feedback" id="stt-feedback" role="status"></p>
+</form>
+</section>
+<section>
+<h2>Cas d’usage de James</h2>
+<small>James reformule la demande et attend ta confirmation à l’oral ou dans le chat de suivi.</small>
+<div class="use-cases">
+<button type="button" data-use-case="decisions" disabled>Retrouver les décisions</button>
+<button type="button" data-use-case="actions" disabled>Lister les actions</button>
+<button type="button" data-use-case="recap" disabled>Résumer la discussion</button>
+</div>
+<p class="feedback" id="use-case-feedback" role="status"></p>
+</section>
+<section id="dialog" hidden>
+<h2>Conversation avec James</h2>
+<ol id="dialog-log" class="dialog-log" role="log" aria-label="Messages de confirmation"></ol>
+<form id="dialog-form">
+<label for="dialog-input">Précise ou corrige ta demande</label>
+<textarea id="dialog-input" maxlength="500" rows="2" placeholder="Non, je veux plutôt les actions sur le planning."></textarea>
+<div class="dialog-actions">
+<button id="dialog-send" type="submit">Envoyer</button>
+<button id="dialog-confirm" type="button">Confirmer</button>
+<button id="dialog-cancel" type="button">Annuler</button>
+</div>
+</form>
+<p class="feedback" id="dialog-feedback" role="status"></p>
+</section>
+<section><h2>Faire parler James</h2>
+<form id="speak-form"><label for="speech">Texte à lire dans Teams</label>
+<textarea id="speech" maxlength="500" rows="3" required></textarea>
+<button id="speak-button" type="submit" disabled>Faire parler James</button>
+<p class="feedback" id="speech-feedback" role="status"></p></form></section>
+<section><h2>Événements de prise de parole</h2><ul id="events"></ul></section>
+<section><h2>Dernières phrases transcrites</h2><ul id="segments"></ul>
+<small id="latency"></small><br>
+<small>Une phrase provisoire peut encore changer. James répond à partir de la transcription confirmée.</small></section>
+</main>
+<script>
+const labels = {offline:'Aucun bot vocal actif', requested:'Envoi demandé', joining:'Connexion à Teams',
+  awaiting_admission:'En salle d’attente', active:'Dans la réunion', stopping:'Le bot quitte la réunion'};
+const state = document.querySelector('#state');
+const hint = document.querySelector('#hint');
+const latency = document.querySelector('#latency');
+const sttCurrent = document.querySelector('#stt-current');
+const sttProvider = document.querySelector('#stt-provider');
+const sttSave = document.querySelector('#stt-save');
+const sttFeedback = document.querySelector('#stt-feedback');
+const sttLabels = {streaming:'ElevenLabs Scribe v2 Realtime connecté',
+  fallback:'Transcription de secours par blocs', whisper_waiting:'Whisper local, en attente de texte',
+  whisper_local:'Whisper local confirmé'};
+let savedProvider;
+let savingProvider = false;
+const speech = document.querySelector('#speech');
+const speakButton = document.querySelector('#speak-button');
+const speechFeedback = document.querySelector('#speech-feedback');
+const useCaseButtons = document.querySelectorAll('[data-use-case]');
+const useCaseFeedback = document.querySelector('#use-case-feedback');
+const dialogPanel = document.querySelector('#dialog');
+const dialogLog = document.querySelector('#dialog-log');
+const dialogForm = document.querySelector('#dialog-form');
+const dialogInput = document.querySelector('#dialog-input');
+const dialogSend = document.querySelector('#dialog-send');
+const dialogConfirm = document.querySelector('#dialog-confirm');
+const dialogCancel = document.querySelector('#dialog-cancel');
+const dialogFeedback = document.querySelector('#dialog-feedback');
+const dialogOutcomes = {confirmed:'Demande confirmée. James prépare sa réponse.', declined:'Demande annulée.',
+  expired:'Conversation expirée. Lance un cas d’usage pour reprendre.'};
+let dialog = null;
+let submittedRevision = null;
+let active = false;
+let sending = false;
+let awaitingTurn = false;
+function updateProviderControls() {
+  sttProvider.disabled = !savedProvider || savingProvider;
+  sttSave.disabled = sttProvider.disabled || sttProvider.value === savedProvider;
+}
+sttProvider.addEventListener('change', () => {
+  sttFeedback.textContent = '';
+  updateProviderControls();
+});
+document.querySelector('#stt-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  if (sttSave.disabled) return;
+  savingProvider = true;
+  updateProviderControls();
+  try {
+    const response = await fetch('/stt-provider', {method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({provider: sttProvider.value})});
+    const result = await response.json();
+    if (!response.ok) {
+      sttFeedback.textContent = result.error || 'Impossible d’enregistrer ce moteur.';
+      return;
+    }
+    savedProvider = result.stt_provider;
+    sttFeedback.textContent = 'Choix enregistré pour la prochaine connexion de James.';
+  } catch {
+    sttFeedback.textContent = 'Connexion à Vexa indisponible.';
+  } finally {
+    savingProvider = false;
+    updateProviderControls();
+  }
+});
+function updateButtons() {
+  speakButton.disabled = !active || sending || !speech.value.trim();
+  for (const button of useCaseButtons) button.disabled = !active || sending || awaitingTurn;
+  const pending = active && dialog?.status === 'pending';
+  const canReply = pending && !sending && !submittedRevision;
+  dialogSend.disabled = !canReply || !dialogInput.value.trim();
+  dialogConfirm.disabled = !canReply || !dialog?.canConfirm;
+  dialogCancel.disabled = !canReply;
+}
+async function sendCommand(path, command, feedback, success) {
+  sending = true;
+  updateButtons();
+  feedback.textContent = 'Envoi…';
+  try {
+    const response = await fetch(path, {method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify(command)});
+    const result = await response.json();
+    if (response.status === 202) {
+      feedback.textContent = success;
+      return true;
+    }
+    else if (response.status === 429) feedback.textContent = 'Attends quelques secondes avant de réessayer.';
+    else feedback.textContent = result.error || 'Envoi refusé.';
+  } catch {
+    feedback.textContent = 'Connexion à Vexa indisponible.';
+  } finally {
+    sending = false;
+    updateButtons();
+  }
+}
+async function sendFeedback(text, clearInput = false) {
+  const request = {dialog_id:dialog.id, revision:dialog.revision, text};
+  submittedRevision = request;
+  const accepted = await sendCommand('/dialog', request, dialogFeedback, 'Message envoyé…');
+  if (accepted && clearInput && dialogInput.value.trim() === text) dialogInput.value = '';
+  if (submittedRevision !== request) {
+    dialogFeedback.textContent = currentDialogFeedback();
+    return;
+  }
+  if (!accepted && submittedRevision === request) {
+    submittedRevision = null;
+    updateButtons();
+  } else if (submittedRevision === request) {
+    setTimeout(() => {
+      if (submittedRevision !== request) return;
+      submittedRevision = null;
+      dialogFeedback.textContent = 'James n’a pas encore répondu. Vérifie la conversation avant de réessayer.';
+      updateButtons();
+    }, 6500);
+  }
+}
+function currentDialogFeedback() {
+  return dialog?.status === 'pending'
+    ? 'Échange temporaire. James attend ta confirmation avant de chercher.'
+    : (dialogOutcomes[dialog?.status] ?? '');
+}
+dialogInput.addEventListener('input', updateButtons);
+dialogForm.addEventListener('submit', (event) => {
+  event.preventDefault();
+  if (!dialogSend.disabled) void sendFeedback(dialogInput.value.trim(), true);
+});
+dialogConfirm.addEventListener('click', () => void sendFeedback('Je confirme.'));
+dialogCancel.addEventListener('click', () => void sendFeedback('Annule.'));
+
+function renderDialog(next) {
+  if (dialog?.id === next?.id && dialog?.revision === next?.revision && dialog?.status === next?.status) return;
+  if (dialog?.id !== next?.id) dialogInput.value = '';
+  dialog = next;
+  submittedRevision = null;
+  dialogPanel.hidden = !dialog;
+  const pending = dialog?.status === 'pending';
+  dialogForm.hidden = !pending;
+  dialogLog.hidden = !pending;
+  dialogLog.replaceChildren();
+  for (const message of dialog?.messages ?? []) {
+    const item = document.createElement('li');
+    item.dataset.role = message.role;
+    const author = document.createElement('strong');
+    author.textContent = message.role === 'user' ? 'Toi' : 'James';
+    item.append(author, message.text);
+    dialogLog.append(item);
+  }
+  dialogLog.scrollTop = dialogLog.scrollHeight;
+  dialogFeedback.textContent = currentDialogFeedback();
+}
+speech.addEventListener('input', updateButtons);
+document.querySelector('#speak-form').addEventListener('submit', (event) => {
+  event.preventDefault();
+  if (!speakButton.disabled) {
+    void sendCommand('/speak', {text:speech.value.trim()}, speechFeedback, 'Commande acceptée par Vexa.');
+  }
+});
+for (const button of useCaseButtons) {
+  button.addEventListener('click', () => {
+    void sendCommand('/use-case', {use_case:button.dataset.useCase}, useCaseFeedback,
+      'Demande envoyée. Tu pourras répondre ici après la reformulation.');
+  });
+}
+function renderList(id, rows, empty) {
+  const list = document.querySelector(id);
+  list.replaceChildren();
+  for (const row of rows.length ? rows : [empty]) {
+    const item = document.createElement('li');
+    item.textContent = row;
+    list.append(item);
+  }
+}
+async function refresh() {
+  try {
+    const response = await fetch('/status', {cache:'no-store'});
+    if (!response.ok) throw new Error('API indisponible');
+    const data = await response.json();
+    active = data.status === 'active';
+    if (!savingProvider && data.stt_provider && data.stt_provider !== savedProvider) {
+      sttProvider.value = savedProvider = data.stt_provider;
+      updateProviderControls();
+    }
+    sttCurrent.textContent = active ? (sttLabels[data.stt_mode] || 'En attente du moteur de transcription.')
+      : 'Aucun moteur en cours d’utilisation.';
+    renderDialog(active ? data.dialog ?? null : null);
+    const last = data.events.at(-1);
+    const awaitingConfirmation = last === 'confirmation de la demande attendue';
+    const awaitingFloor = last === 'main levée' || last === 'raccourci « Lever la main » envoyé';
+    awaitingTurn = dialog?.status === 'pending' || awaitingConfirmation || last === 'demande confirmée' || awaitingFloor;
+    updateButtons();
+    state.textContent = labels[data.status] || 'État inconnu';
+    hint.textContent = awaitingConfirmation
+      ? 'Tu peux répondre dans le tableau de bord ou dire « Oui, James » pour confirmer.'
+      : awaitingFloor
+      ? 'Réponse prête. James parle après 2 s de silence ou dès « Oui, James ». S’il attend toujours après 10 s, il répond dans le chat.'
+      : data.status === 'active' ? 'Tu peux dire « James, quelles décisions a-t-on prises ? »' : '';
+    renderList('#events', data.events, 'Aucun événement vocal détecté.');
+    const metrics = [];
+    if (Number.isFinite(data.first_pcm_ms)) metrics.push(`Dernière voix : premier audio en ${data.first_pcm_ms} ms`);
+    latency.textContent = metrics.join(' · ');
+    renderList('#segments', data.segments.map(row => (row.final ? '' : 'Provisoire · ') + row.text),
+      'Aucune phrase reçue.');
+  } catch {
+    active = false;
+    updateButtons();
+    state.textContent = 'Connexion à Vexa indisponible';
+    hint.textContent = 'Nouvelle tentative dans quelques secondes.';
+  } finally {
+    setTimeout(refresh, active ? 550 : 2000);
+  }
+}
+refresh();
+</script>

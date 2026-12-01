@@ -101,6 +101,7 @@ def build_invocation(
     meeting_api_callback_url: Optional[str] = None,
     transcribe_enabled: bool = True,
     recording_enabled: bool = False,
+    voice_agent_enabled: Optional[bool] = None,
     capture_modes: Optional[list[str]] = None,
     capture_signal_enabled: Optional[bool] = None,
     recording_upload_url: Optional[str] = None,
@@ -163,6 +164,7 @@ def build_invocation(
         # paths are unaffected either way. None is STRIPPED below, which leaves the bot on its own
         # VEXA_CAPTURE_SIGNAL env default (the local hot-loop path); the spawn path always passes an
         # explicit boolean so a prod bot never has to guess.
+        "voiceAgentEnabled": voice_agent_enabled,
         "captureSignalEnabled": capture_signal_enabled,
         "recordingUploadUrl": recording_upload_url,
         "meetingApiCallbackUrl": meeting_api_callback_url,

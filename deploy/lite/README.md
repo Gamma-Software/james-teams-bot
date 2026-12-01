@@ -59,6 +59,26 @@ vexa-lite-storagedata` to wipe). After a MinIO upgrade, startup uses the new sto
 `vexa-lite-miniodata` untouched. Old recordings do not play back until copied with the opt-in
 `make -C deploy/lite migrate-storage` ([upgrade guide](../../docs/docs/upgrade-from-minio.mdx)).
 
+### ElevenLabs transcription (opt-in)
+
+Set `ELEVENLABS_API_KEY` in the repository's ignored `.env` file with permission for Speech to Text.
+Start Lite with `make -C deploy/lite up STT_PROVIDER=elevenlabs`. Keep the same deployment
+arguments if you use custom container names or ports. New Teams bots use Scribe v2 Realtime
+with partials over WebSocket and finalized text after a pause. Teams names appear when there is
+one clear active-speaker hint. The private Docker adapter uses Scribe v2 in batches for
+other supported meetings and as a fallback for Teams. Set `ELEVENLABS_REALTIME_STT=0` on
+the Lite Make command to prefer the batch adapter. ElevenLabs' normal logging and billing apply.
+The local James dashboard can save Whisper local as the next Teams voice bot's engine.
+For this deployment the dashboard records the choice in Lite's persistent state, and the
+bot reads it at startup. The meeting in progress keeps its engine.
+Use `STT_PROVIDER=whisper LOCAL_STT=1` on the next restart to return to local transcription.
+
+For semantic detection of questions directed at James, add `VEXA_JEV_API_KEY` (TypeSafe)
+or `VEXA_JEV_OPENROUTER_KEY` (OpenRouter) to Lite's ignored `.env`. The bot sends finalized
+utterances and at most three preceding lines to Jev while listening for a request. Its
+classification opens the usual confirmation dialogue. The meeting commands run after
+human confirmation. If Jev is unavailable, explicit commands still work.
+
 ## What's inside
 
 Supervised by `supervisord`:

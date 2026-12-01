@@ -5,7 +5,7 @@
   "description": "Control-plane → bot command bus over redis pub/sub (channel `bot_commands:meeting:{meeting_id}`). One JSON message per command, discriminated by `action`. Unknown actions are ignored.",
   "$defs": {
     "ActAction": {
-      "enum": ["leave", "reconfigure", "speak", "speak_audio", "speak_stop", "chat_send", "chat_read", "screen_show", "screen_stop", "avatar_set", "avatar_reset"]
+      "enum": ["leave", "reconfigure", "speak", "speak_audio", "speak_stop", "voice_request", "voice_feedback", "chat_send", "chat_read", "screen_show", "screen_stop", "avatar_set", "avatar_reset"]
     },
     "Leave": { "type": "object", "additionalProperties": false, "required": ["action"], "properties": { "action": { "const": "leave" } } },
     "Reconfigure": {
@@ -15,6 +15,19 @@
     "Speak": { "type": "object", "additionalProperties": false, "required": ["action", "text"], "properties": { "action": { "const": "speak" }, "text": { "type": "string" }, "voice": { "type": "string" } } },
     "SpeakAudio": { "type": "object", "additionalProperties": false, "required": ["action"], "properties": { "action": { "const": "speak_audio" }, "url": { "type": "string" }, "audioBase64": { "type": "string" } } },
     "SpeakStop": { "type": "object", "additionalProperties": false, "required": ["action"], "properties": { "action": { "const": "speak_stop" } } },
+    "VoiceRequest": {
+      "description": "Ask the voice agent to confirm a supported meeting task before preparing a reply.",
+      "type": "object", "additionalProperties": false, "required": ["action", "use_case"],
+      "properties": { "action": { "const": "voice_request" }, "use_case": { "enum": ["decisions", "actions", "recap"] } }
+    },
+    "VoiceFeedback": {
+      "description": "Send feedback on the specified revision of a pending voice dialogue.",
+      "type": "object", "additionalProperties": false, "required": ["action", "dialog_id", "revision", "text"],
+      "properties": {
+        "action": { "const": "voice_feedback" }, "dialog_id": { "type": "string", "pattern": "^[0-9a-f-]{36}$" },
+        "revision": { "type": "integer", "minimum": 0 }, "text": { "type": "string", "minLength": 1, "maxLength": 500 }
+      }
+    },
     "ChatSend": {
       "description": "Type `text` into the meeting chat. `id` names the send: the bot reports whether the line posted as a `chat_send_result` carrying that id on its signed `transcription_segments` stream (transcript.v1 `ChatSendResult`). Without an id the bot reports nothing.",
       "type": "object", "additionalProperties": false, "required": ["action", "text"],
@@ -29,8 +42,8 @@
       "description": "Any one command.",
       "oneOf": [
         { "$ref": "#/$defs/Leave" }, { "$ref": "#/$defs/Reconfigure" },
-        { "$ref": "#/$defs/Speak" }, { "$ref": "#/$defs/SpeakAudio" }, { "$ref": "#/$defs/SpeakStop" },
-        { "$ref": "#/$defs/ChatSend" }, { "$ref": "#/$defs/ChatRead" },
+        { "$ref": "#/$defs/Speak" }, { "$ref": "#/$defs/SpeakAudio" }, { "$ref": "#/$defs/SpeakStop" }, { "$ref": "#/$defs/VoiceRequest" },
+        { "$ref": "#/$defs/VoiceFeedback" }, { "$ref": "#/$defs/ChatSend" }, { "$ref": "#/$defs/ChatRead" },
         { "$ref": "#/$defs/ScreenShow" }, { "$ref": "#/$defs/ScreenStop" },
         { "$ref": "#/$defs/AvatarSet" }, { "$ref": "#/$defs/AvatarReset" }
       ]

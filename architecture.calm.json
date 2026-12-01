@@ -241,6 +241,18 @@
    ]
   },
   {
+   "unique-id": "elevenlabs-realtime",
+   "node-type": "service",
+   "name": "ElevenLabs Scribe Realtime",
+   "description": "Operator-selected external WebSocket endpoint for low-latency Teams transcription",
+   "interfaces": [
+    {
+     "unique-id": "elevenlabs-stt-ws",
+     "type": "api"
+    }
+   ]
+  },
+  {
    "unique-id": "system-webhook",
    "node-type": "service",
    "name": "operator terminal callback",
@@ -1457,7 +1469,7 @@
    "unique-id": "bot-commands",
    "node-type": "data-asset",
    "name": "bot_commands:meeting:{id} (pubsub)",
-   "description": "acts.v1 commands (leave/reconfigure/chat_send) to the bot",
+   "description": "acts.v1 commands to the bot, including voice requests and dialogue feedback",
    "controls": {
     "ownership": {
      "description": "single writer (P23)",
@@ -1473,6 +1485,28 @@
         ],
         "match": "bot_commands:",
         "op": "publish"
+       }
+      }
+     ]
+    }
+   }
+  },
+  {
+   "unique-id": "voice-dialog-tmpfs",
+   "node-type": "data-asset",
+   "name": "Temporary voice dialogue",
+   "description": "Per-meeting snapshot in Lite's shared memory for the operator's local dashboard. The bot erases dialogue text at close and removes the snapshot on stop.",
+   "controls": {
+    "ownership": {
+     "description": "single writer (P23)",
+     "requirements": [
+      {
+       "requirement-url": "calm/controls/single-writer.requirement.json",
+       "config": {
+        "control-id": "vexa-p23-single-writer",
+        "name": "Single-writer ownership",
+        "description": "The bot owns the pending dialogue and publishes each revision.",
+        "writers": ["bot"]
        }
       }
      ]
@@ -2686,6 +2720,7 @@
       "bm-status",
       "u-meetings",
       "bot-commands",
+      "voice-dialog-tmpfs",
       "segments-table",
       "recording-blob",
       "userdata-blob",
@@ -3133,6 +3168,92 @@
    "metadata": [
     {
      "access": "read"
+    }
+   ]
+  },
+  {
+   "unique-id": "bot-elevenlabs-realtime",
+   "relationship-type": {
+    "connects": {
+     "source": {
+      "node": "bot"
+     },
+     "destination": {
+      "node": "elevenlabs-realtime",
+      "interface": "elevenlabs-stt-ws"
+     }
+    }
+   },
+   "description": "One authenticated WebSocket sends captured Teams PCM and receives provisional and timed confirmed transcripts",
+   "metadata": [
+    {
+     "access": "call"
+    }
+   ],
+   "controls": {
+    "data-egress": {
+     "description": "Only on Lite when the operator selects ElevenLabs realtime STT and supplies its credential",
+     "requirements": [
+      {
+       "requirement-url": "calm/controls/no-egress.requirement.json",
+       "config": {
+        "control-id": "vexa-no-egress",
+        "name": "Tenant data egress",
+        "description": "Realtime speech recognition for an operator-selected provider.",
+        "dataClass": "audio",
+        "destination": "external-saas",
+        "egressApproved": true
+       }
+      }
+     ]
+    }
+   }
+  },
+  {
+   "unique-id": "bot-jev-address",
+   "relationship-type": {
+    "connects": {
+     "source": {"node": "bot"},
+     "destination": {"node": "signal-model", "interface": "signal-model-endpoint"}
+    }
+   },
+   "description": "Classify whether a finalized Teams utterance is addressed to James, with up to three preceding utterances",
+   "metadata": [{"access": "call"}],
+   "controls": {
+    "data-egress": {
+     "description": "Only when an operator configures a Jev credential for this bot",
+     "requirements": [
+      {
+       "requirement-url": "calm/controls/no-egress.requirement.json",
+       "config": {
+        "control-id": "vexa-no-egress",
+        "name": "Tenant data egress",
+        "description": "Jev receives text for request classification.",
+        "dataClass": "transcript",
+        "destination": "external-saas",
+        "egressApproved": true
+       }
+      }
+     ]
+    }
+   }
+  },
+  {
+   "unique-id": "voice-dialog-write",
+   "relationship-type": {
+    "connects": {
+     "source": {
+      "node": "bot"
+     },
+     "destination": {
+      "node": "voice-dialog-tmpfs"
+     }
+    }
+   },
+   "description": "Atomically publish or clear the local confirmation conversation",
+   "metadata": [
+    {
+     "access": "write"
     }
    ]
   },

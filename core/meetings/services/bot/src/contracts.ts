@@ -118,6 +118,8 @@ export type Act =
   | { action: 'speak'; text: string; voice?: string }
   | { action: 'speak_audio'; url?: string; audioBase64?: string }
   | { action: 'speak_stop' }
+  | { action: 'voice_request'; use_case: VoiceUseCase }
+  | { action: 'voice_feedback'; dialog_id: string; revision: number; text: string }
   | { action: 'chat_send'; text: string; id?: string }
   | { action: 'chat_read' }
   | { action: 'screen_show'; imageUrl?: string; text?: string }
@@ -125,11 +127,14 @@ export type Act =
   | { action: 'avatar_set'; url: string }
   | { action: 'avatar_reset' };
 
+export const VOICE_USE_CASES = ['decisions', 'actions', 'recap'] as const;
+export type VoiceUseCase = typeof VOICE_USE_CASES[number];
+
 export type ActAction = Act['action'];
 
 export const ACT_ACTIONS: readonly ActAction[] = [
   'leave', 'reconfigure',
-  'speak', 'speak_audio', 'speak_stop',
+  'speak', 'speak_audio', 'speak_stop', 'voice_request', 'voice_feedback',
   'chat_send', 'chat_read',
   'screen_show', 'screen_stop', 'avatar_set', 'avatar_reset',
 ];
@@ -142,6 +147,15 @@ export function parseAct(msg: unknown): Act | null {
   if (!msg || typeof msg !== 'object') return null;
   const action = (msg as { action?: unknown }).action;
   if (typeof action !== 'string' || !(ACT_ACTIONS as readonly string[]).includes(action)) return null;
+  if (action === 'voice_request' && !(VOICE_USE_CASES as readonly unknown[]).includes(
+    (msg as { use_case?: unknown }).use_case,
+  )) return null;
+  if (action === 'voice_feedback') {
+    const {dialog_id, revision, text} = msg as Record<string, unknown>;
+    if (typeof dialog_id !== 'string' || !/^[0-9a-f-]{36}$/.test(dialog_id)
+      || typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 0
+      || typeof text !== 'string' || !text.trim() || text.length > 500) return null;
+  }
   return msg as Act;
 }
 

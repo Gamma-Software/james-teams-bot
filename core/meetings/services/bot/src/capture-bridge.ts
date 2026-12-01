@@ -747,6 +747,8 @@ export async function startCaptureBridge(
   onChat?: (sender: string, text: string) => void,
   /** Active-phase silence signal. It remains unavailable until page capture reports ready. */
   activity?: RemoteAudioActivityTap,
+  voiceActivity?: RemoteAudioActivityTap,
+  realtimeTeams = false,
 ): Promise<() => Promise<void>> {
   const mixed = isMixedLanePlatform(inv.platform);
   const perTrack = isPerTrackLanePlatform(inv.platform);   // Zoom: per-track through the per-channel lane
@@ -831,7 +833,17 @@ export async function startCaptureBridge(
   await page.exposeFunction('__vexaTeamsCaption', onTeamsCaption).catch(() => { /* optional */ });
   await page.exposeFunction('__vexaCsrc', onCsrc).catch(() => { /* optional */ });
   await page.exposeFunction('__vexaObservation', onObservation).catch(() => { /* optional */ });
-  await page.exposeFunction('__vexaRemoteAudioReady', (): void => activity?.ready()).catch((e: Error) => {
+  if (voiceActivity) {
+    await page.exposeFunction('__vexaVoiceFrameActivity', (audible: boolean): void => {
+      voiceActivity.observeRemoteEnergy(audible === true ? 1 : 0);
+    }).catch((e: Error) => {
+      if (!String(e.message).includes('already registered')) throw e;
+    });
+  }
+  await page.exposeFunction('__vexaRemoteAudioReady', (): void => {
+    activity?.ready();
+    voiceActivity?.ready();
+  }).catch((e: Error) => {
     if (!String(e.message).includes('already registered')) throw e;
   });
   // #1192: how many remote streams the mix is CURRENTLY connected to and receiving from. Frame
@@ -850,7 +862,7 @@ export async function startCaptureBridge(
   // ── Start the page-side capture (VexaBrowserUtils preferred; production inline fallback). ──
   // The body of this callback runs IN THE BROWSER (Playwright serializes it); DOM globals are
   // reached via globalThis (this file type-checks against the Node lib — no DOM types here).
-  await page.evaluate(async ({ isMixed, isPerTrack, isJitsi, isTeams, isZoom, botName, mainAudioGraceMs, mainAudioSilenceMs, mainAudioEnergyRms }) => {
+  await page.evaluate(async ({ isMixed, isPerTrack, isJitsi, isTeams, isZoom, botName, mainAudioGraceMs, mainAudioSilenceMs, mainAudioEnergyRms, realtimeTeams }) => {
     const w = (globalThis as any) as Record<string, any>;
     if (isMixed) {
       // Zoom/Teams/Jitsi ride the WebRTC hook (installRemoteAudioHook, installed pre-nav), which mirrors
@@ -1173,7 +1185,15 @@ export async function startCaptureBridge(
             // speaker-hint binder align frames to hints; without it ~3/4 of hints missed → misattribution.
             w.__vexaPerSpeakerAudioData(0, Array.from(pcm), tsMs);
           };
-          Promise.resolve(w.VexaBrowserUtils.createMixedAudioCapture(w.__vexaMixDest.stream, meterAndForward))
+          const activityOptions = typeof w.__vexaVoiceFrameActivity === 'function'
+            ? { onFrameActivity: (audible: boolean) => {
+              void w.__vexaVoiceFrameActivity(audible)?.catch(() => {});
+            } }
+            : undefined;
+          Promise.resolve(w.VexaBrowserUtils.createMixedAudioCapture(w.__vexaMixDest.stream, meterAndForward, {
+            ...activityOptions,
+            ...(realtimeTeams ? {emitSilence: true, bufferSize: 2048} : {}),
+          }))
             .then((cap: any) => {
               w.__vexaMixedCapture = cap;
               // THE CLOCK STARTS WHEN CAPTURE STARTS, NOT WHEN AUDIO ARRIVES.
@@ -1359,7 +1379,7 @@ export async function startCaptureBridge(
       mainAudioGraceMs: Number(process.env.VEXA_TEAMS_MAIN_AUDIO_GRACE_MS || 15000),
       // How long a PICKED mix may stay wholly silent before the lane abandons it for every track.
       mainAudioSilenceMs: Number(process.env.VEXA_TEAMS_MAIN_AUDIO_SILENCE_MS || 20000),
-      mainAudioEnergyRms: Number(process.env.VEXA_TEAMS_MAIN_AUDIO_ENERGY_RMS || 0.006) }).catch((e) => {
+      mainAudioEnergyRms: Number(process.env.VEXA_TEAMS_MAIN_AUDIO_ENERGY_RMS || 0.006), realtimeTeams }).catch((e) => {
     console.error(`[bot] capture bridge: page-side start failed: ${String(e)}`); // L4: surfaces only on the VM
   });
 
@@ -1375,6 +1395,7 @@ export async function startCaptureBridge(
   return async () => {
     if (countersTimer) clearInterval(countersTimer);
     activity?.unavailable();
+    voiceActivity?.unavailable();
     await page.evaluate(() => {
       const w = (globalThis as any) as Record<string, any>;
       try { w.__vexaGmeetCapture?.stop?.(); } catch { /* best-effort */ }
@@ -1389,6 +1410,7 @@ export async function startCaptureBridge(
       // reason: the tail survives here or nowhere.
       try { w.__vexaCsrcPoll?.destroy?.(); w.__vexaCsrcPoll = null; } catch { /* best-effort */ }
       try { w.__vexaJitsiSpeakers?.destroy?.(); w.__vexaJitsiSpeakers = null; } catch { /* best-effort */ }
+      try { w.__vexaTeamsChat?.destroy?.(); w.__vexaTeamsChat = null; } catch { /* best-effort */ }
       try { w.__vexaJitsiChat?.destroy?.(); w.__vexaJitsiChat = null; } catch { /* best-effort */ }
       try { w.__vexaZoomSpeakers?.destroy?.(); w.__vexaZoomSpeakers = null; } catch { /* best-effort */ }
       try { if (w.__vexaMixRescan) { (globalThis as any).clearInterval(w.__vexaMixRescan); w.__vexaMixRescan = null; } } catch { /* */ }
@@ -1509,20 +1531,128 @@ export interface SpeakController {
   stop(): Promise<void>;
 }
 
+/** Use the pinned Teams hand control or the reaction menu. */
+export async function setTeamsHand(page: Page, raised: boolean): Promise<boolean> {
+  const raiseButton = page.getByRole('button', { name: /^(raise hand|raise your hand|lever la main)(?:$|[\s(])/i }).first();
+  const lowerButton = page.getByRole('button', { name: /^(lower hand|lower your hand|baisser la main)(?:$|[\s(])/i }).first();
+  const pinned = page.locator(
+    'button[data-tid="raise-hand-button"][aria-pressed], button[data-tid="raise-hand"][aria-pressed]',
+  ).first();
+  const state = async (): Promise<boolean | undefined> => {
+    if (await lowerButton.isVisible()) return true;
+    if (await raiseButton.isVisible()) return false;
+    if (await pinned.isVisible()) return await pinned.getAttribute('aria-pressed') === 'true';
+    return undefined;
+  };
+
+  const previous = await state();
+  if (previous === raised) return true;
+
+  const button = raised ? raiseButton : lowerButton;
+  if (await button.isVisible()) {
+    await button.click({ timeout: 1500 });
+  } else if (previous !== undefined) {
+    await pinned.click({ timeout: 1500 });
+  } else {
+    // Opening the reactions menu exposes the actual hand state without blindly toggling it.
+    const reactions = page.getByRole('button', { name: /^(react(?:ions)?|show reactions|réagir|réactions|afficher les réactions)(?:$|[\s(])/i }).first();
+    if (!await reactions.isVisible()) return false;
+    await reactions.click({ timeout: 1500 });
+    try {
+      const raiseName = /^(raise hand|raise your hand|lever la main)(?:$|[\s(])/i;
+      const lowerName = /^(lower hand|lower your hand|baisser la main)(?:$|[\s(])/i;
+      const menuRaise = page.getByRole('menuitem', { name: raiseName })
+        .or(page.getByRole('button', { name: raiseName }))
+        .or(page.getByText(/^(raise hand|raise your hand|lever la main)$/i)).first();
+      const menuLower = page.getByRole('menuitem', { name: lowerName })
+        .or(page.getByRole('button', { name: lowerName }))
+        .or(page.getByText(/^(lower hand|lower your hand|baisser la main)$/i)).first();
+      if (await (raised ? menuLower : menuRaise).isVisible()) return true;
+      const menuButton = raised ? menuRaise : menuLower;
+      if (!await menuButton.isVisible()) return false;
+      await menuButton.click({ timeout: 1500 });
+      // The menu dismisses on selection; the action targeted a specific state.
+      return true;
+    } finally {
+      if (await reactions.getAttribute('aria-expanded').catch(() => null) === 'true') {
+        await page.keyboard.press('Escape');
+      }
+    }
+  }
+
+  await (raised ? lowerButton : raiseButton).waitFor({ state: 'visible', timeout: 1200 }).catch(() => {});
+  return await state() === raised;
+}
+
+/** Teams web exposes Ctrl+Shift+K even when the Raise button is hidden in More actions. */
+export function createTeamsHandController(page: Page) {
+  let lastRequestedState = false;
+  return async (raised: boolean): Promise<'applied' | 'shortcut' | 'unavailable'> => {
+    try {
+      if (await setTeamsHand(page, raised)) {
+        lastRequestedState = raised;
+        return 'applied';
+      }
+      if (lastRequestedState === raised) return 'shortcut';
+      // Escape closes an open toolbar flyout. The shortcut is a toggle, so only issue it
+      // on a state change requested by this bot. A human may lower the hand independently.
+      await page.keyboard.press('Escape');
+      await page.keyboard.press('Control+Shift+K');
+      lastRequestedState = raised;
+      return 'shortcut';
+    } catch (error) {
+      console.warn(`[bot] Teams hand control failed: ${String(error)}`);
+      return 'unavailable';
+    }
+  };
+}
+
 export function createSpeakController(page: Page, inv: Invocation): SpeakController {
   const enabled = !!inv.voiceAgentEnabled;
   const platform = inv.platform;
   const tts = createTtsPlayback((m) => console.log(`[bot] ${m}`));   // OS-level TTS→tts_sink half
 
+  let speaking = false;
+
   // Toggle the meeting-UI mic button so the bot is audible only while speaking (production
   // unmutes before speech + auto-mutes after — index.ts:1039–1059). The PulseAudio source
   // (tts_sink → virtual_mic) is the actual audio path and is provided by the VM image.
-  const setMic = async (on: boolean): Promise<void> => {
+  const setMic = async (on: boolean): Promise<boolean> => {
     // Runs IN THE BROWSER; reach the DOM via globalThis (no DOM types in this Node-typed file).
-    await page.evaluate(({ on, platform }) => {
+    return page.evaluate(({ on, platform }) => {
       const doc = (globalThis as any).document;
       const click = (sel: string) => doc?.querySelector(sel)?.click();
-      if (platform === 'teams') click('#microphone-button');
+      if (platform === 'teams') {
+        const micSelector = '#microphone-button, #mic-button, [data-tid="toggle-mute"], [data-tid="microphone-button"]';
+        const unmuteLabel = /\bunmute\b|\bturn (?:on (?:your |the )?mic|(?:your |the )?mic(?:rophone)? on)\b|\b(?:ré)?activer (?:le|votre) micro/i;
+        const muteLabel = /\bmute\b|\bturn (?:off (?:your |the )?mic|(?:your |the )?mic(?:rophone)? off)\b|(?:désactiver|couper) (?:le|votre) micro/i;
+        const controls = (Array.from(doc?.querySelectorAll('button, [role="button"]') ?? []) as any[])
+          .filter((button) => button.getClientRects().length > 0);
+        const labelOf = (button: any): string => ['aria-label', 'title', 'data-tooltip-content']
+          .map((attribute) => button.getAttribute(attribute) ?? '').join(' ');
+        const button = controls.find((candidate) => candidate.matches(micSelector))
+          ?? controls.find((candidate) => {
+            const label = labelOf(candidate);
+            return !/\b(?:all|everyone|participant)\b/i.test(label)
+              && (unmuteLabel.test(label) || muteLabel.test(label))
+              && candidate.closest('[role="toolbar"], [data-tid*="calling"], [data-tid*="control"]');
+          });
+        if (!button || button.disabled || button.getAttribute('aria-disabled') === 'true') {
+          console.warn('[vexa-voice] Teams microphone control missing or disabled');
+          return false;
+        }
+        const label = labelOf(button);
+        const pressed = button.getAttribute('aria-pressed');
+        const muted = muteLabel.test(label) && !unmuteLabel.test(label) ? false
+          : unmuteLabel.test(label) ? true
+            : pressed === 'true' ? false : pressed === 'false' ? true : undefined;
+        if (muted === undefined) {
+          console.warn('[vexa-voice] Teams microphone state unavailable');
+          return false;
+        }
+        if (muted === on) button.click();
+        return true;
+      }
       else if (platform === 'zoom') click('.join-audio-container__btn');
       else {
         // Google Meet / Jitsi: the mic toggle is identified by its aria-label —
@@ -1531,18 +1661,24 @@ export function createSpeakController(page: Page, inv: Invocation): SpeakControl
           .find((b: any) => /microphone|mute audio/i.test(b.getAttribute('aria-label') ?? '')) as any;
         btn?.click();
       }
-      void on; // toggle is a click; on/off intent is logged by the caller
-    }, { on, platform }).catch(() => { /* L4: best-effort UI drive */ });
+      return true;
+    }, { on, platform }).catch(() => false);
   };
 
   return {
     async speak(text: string, voice?: string): Promise<void> {
       if (!enabled) { console.error('[bot] speak ignored: voiceAgentEnabled is false'); return; }
-      console.log(`[bot] speak: "${text.slice(0, 60)}"`);
-      await setMic(true);                                     // (a) unmute the meeting-UI mic button
-      // (b) synthesize via the TTS service + stream PCM to tts_sink → virtual_mic (the bot's mic).
-      await tts.speak(text, voice).catch((e) => console.error(`[bot] speak: tts failed: ${String(e)}`));
-      await setMic(false);                                    // (c) re-mute after the tail
+      if (speaking) { console.warn('[bot] speech already in progress'); return; }
+      speaking = true;
+      try {
+        if (!await setMic(true)) { console.error('[bot] could not enable the meeting microphone'); return; }
+        await tts.speak(text, voice);
+      } catch (error) {
+        console.error(`[bot] speech failed: ${String(error)}`);
+      } finally {
+        if (!await setMic(false)) console.error('[bot] could not mute the meeting microphone');
+        speaking = false;
+      }
     },
     async stop(): Promise<void> {
       if (!enabled) return;
@@ -1630,16 +1766,77 @@ async function sendGmeetTrusted(page: Page, text: string, landWaitMs: number): P
   }
 }
 
+const TEAMS_CHAT_COMPOSER = [
+  '[data-tid="ckeditor"][contenteditable="true"]',
+  '[data-tid="chat-message-input"] [contenteditable="true"]',
+  '[data-tid="chat-pane"] [contenteditable="true"][role="textbox"]',
+  '[contenteditable="true"][role="textbox"][aria-label*="message" i]',
+].join(', ');
+
+async function openTeamsChat(page: Page): Promise<void> {
+  const panel = page.locator('[data-tid="chat-pane-list"], [data-tid="message-pane-list-runway"], [data-tid="chatPaneMessageList"]').first();
+  if (await panel.isVisible() || await page.locator(TEAMS_CHAT_COMPOSER).first().isVisible()) return;
+  const button = page.locator('button[data-tid="chat-button"], button[data-tid="chat-rail-button"]')
+    .or(page.getByRole('button', { name: /^(?:chat|show chat|chat with participants|conversation|afficher la conversation)(?:$|[\s(])/i })).first();
+  if (await button.isVisible() && await button.getAttribute('aria-pressed') !== 'true'
+      && await button.getAttribute('aria-expanded') !== 'true') {
+    await button.click({ timeout: 2500 });
+  }
+}
+
+export async function startTeamsChatReader(page: Page): Promise<void> {
+  await openTeamsChat(page);
+  const ready = await page.evaluate(() => {
+    const w = globalThis as any;
+    if (!w.VexaBrowserUtils?.createTeamsChat) return false;
+    w.__vexaTeamsChat ??= w.VexaBrowserUtils.createTeamsChat({
+      skipInitialMessages: true,
+      onMessage: ({ sender, text }: { sender: string; text: string }) => w.__vexaChatMessage?.(sender, text),
+    });
+    return true;
+  });
+  if (!ready) throw new Error('Teams chat reader missing from browser bundle');
+}
+
+async function sendTeamsChat(page: Page, text: string, landWaitMs: number): Promise<ChatSendResult> {
+  try {
+    await openTeamsChat(page);
+    const composer = page.locator(TEAMS_CHAT_COMPOSER).first();
+    if (!await composer.isVisible() || !await composer.isEditable()) {
+      return { sent: false, reason: 'no_composer' };
+    }
+    const messageBodies = page.locator('[data-tid="messageBodyContent"], [data-mid] [id^="content-"]');
+    const exact = page.getByText(text, { exact: true });
+    const matching = messageBodies.and(exact);
+    const before = await matching.count();
+    await composer.fill(text, { timeout: 3000 });
+    await composer.press('Enter', { timeout: 3000 });
+    await matching.nth(before).waitFor({ state: 'attached', timeout: landWaitMs }).catch(() => {});
+    return await matching.count() > before
+      ? { sent: true, via: 'Teams web chat' } : { sent: false, reason: 'not_landed' };
+  } catch {
+    return { sent: false, reason: 'page_error' };
+  }
+}
+
 export function createChatSender(page: Page, inv: Invocation, opts: { landWaitMs?: number } = {}): ChatSender {
   const platform = inv.platform;
   const landWaitMs = opts.landWaitMs ?? GMEET_CHAT_LAND_WAIT_MS;
+  let teamsSend: Promise<void> = Promise.resolve();
   const report = (text: string, r: ChatSendResult): ChatSendResult => {
-    if (r.sent) console.log(`[bot] chat_send: sent via ${r.via}: "${text.slice(0, 60)}"`);
+    if (r.sent && platform === 'teams') console.log('[bot] Teams chat reply delivered');
+    else if (r.sent) console.log(`[bot] chat_send: sent via ${r.via}: "${text.slice(0, 60)}"`);
     else console.error(`[bot] chat_send_failed reason=${r.reason} platform=${platform} chars=${text.length}`);
     return r;
   };
   return {
     async send(text: string): Promise<ChatSendResult> {
+      if (platform === 'teams') {
+        // Voice fallback, chat replies and API sends share the same Teams composer.
+        const delivery = teamsSend.then(() => sendTeamsChat(page, text, landWaitMs));
+        teamsSend = delivery.then(() => {});
+        return report(text, await delivery);
+      }
       if (platform !== 'google_meet' && platform !== 'jitsi') return report(text, { sent: false, reason: 'unsupported_platform' });
       const trusted = platform === 'google_meet' ? await sendGmeetTrusted(page, text, landWaitMs) : null;
       if (trusted) return report(text, trusted);

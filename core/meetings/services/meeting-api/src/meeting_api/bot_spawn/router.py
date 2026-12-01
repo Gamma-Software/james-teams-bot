@@ -665,6 +665,7 @@ def build_router(
                     allowed_languages=body.get("allowed_languages"),
                     task=body.get("task"),
                     transcription_tier=body.get("transcription_tier", "realtime"),
+                    voice_agent_enabled=(platform == "teams" and body.get("voice_agent_enabled") is True),
                     recording_enabled=_resolve_recording_enabled(body.get("recording_enabled")),
                     transcribe_enabled=transcribe_enabled,
                     automatic_leave=_resolve_automatic_leave(body.get("automatic_leave")),

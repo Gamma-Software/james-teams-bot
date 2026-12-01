@@ -29,6 +29,12 @@ export interface MixedAudioOptions {
   sampleRate?: number;
   /** Skip near-silent frames below this peak amplitude. Default 0.005. */
   silenceThreshold?: number;
+  /** Send silent PCM to consumers with their own streaming VAD. */
+  emitSilence?: boolean;
+  /** ScriptProcessor buffer length. The low-latency lane requests 2048 samples. */
+  bufferSize?: 2048 | 4096;
+  /** Called for every processed frame, including frames below the PCM delivery threshold. */
+  onFrameActivity?: (audible: boolean) => void;
   /** Re-play the stream to the speakers (un-mute the captured tab). Default true. */
   replay?: boolean;
   log?: (msg: string) => void;
@@ -46,7 +52,7 @@ export async function createMixedAudioCapture(
   // ── CAPTURE — 16 kHz context + ScriptProcessor (no worklet module → no CSP) ────
   const ctx = new AudioContext({ sampleRate: SR });
   const source = ctx.createMediaStreamSource(stream);
-  const proc = ctx.createScriptProcessor(4096, 1, 1);
+  const proc = ctx.createScriptProcessor(opts.bufferSize ?? 4096, 1, 1);
   // Accumulated-audio-time clock: stamp each frame with the wall-clock of the AUDIO it holds
   // (anchor + samples-so-far / rate), NOT Date.now() at callback time. The ScriptProcessor fires a
   // buffer-length (~256ms) AFTER the audio was captured, and that latency + event-loop jitter is
@@ -61,7 +67,8 @@ export async function createMixedAudioCapture(
     processedSamples += input.length;
     let maxVal = 0;
     for (let i = 0; i < input.length; i++) { const a = Math.abs(input[i]); if (a > maxVal) maxVal = a; }
-    if (maxVal > SILENCE) onPcm(new Float32Array(input), tsMs);   // copy — the buffer is reused
+    opts.onFrameActivity?.(maxVal > SILENCE);
+    if (opts.emitSilence || maxVal > SILENCE) onPcm(new Float32Array(input), tsMs); // buffer is reused
   };
   source.connect(proc);
   proc.connect(ctx.destination);                           // pull the processor (outputs silence)

@@ -18,6 +18,7 @@ flowchart LR
   bm_status[("bm:meeting:{id}:status (pubsub)")]
   u_meetings[("u:{user}:meetings (pubsub)")]
   bot_commands[("bot_commands:meeting:{id} (pubsub)")]
+  voice_dialog_tmpfs[("Temporary voice dialogue")]
   unit_in[("unit:{id}:in (stream)")]
   va_chat[("va:meeting:{id}:chat (pubsub)")]
   identity_db[("identity (users/api_tokens/orgs)")]
@@ -61,6 +62,7 @@ flowchart LR
   remote_browser -->|write| userdata_blob
   gateway -.->|read| recording_blob
   bot -.->|read| bot_commands
+  bot -->|write| voice_dialog_tmpfs
   meeting_api -->|write| bm_status
   meeting_api -->|write| u_meetings
   meeting_api -->|write| bot_commands

@@ -46,6 +46,7 @@ flowchart LR
   subgraph signals["signals"]
     signals_service["signals"]
   end
+  elevenlabs_realtime["ElevenLabs Scribe Realtime"]
   slim["slim"]
   extension["extension"]
   claude_plugin["claude-plugin"]
@@ -58,6 +59,8 @@ flowchart LR
   meeting_api -->|"write"| segments_table
   bot -->|"HTTP"| meeting_api
   bot -->|"HTTPS"| transcription
+  bot -->|"call"| elevenlabs_realtime
+  bot -->|"call"| signal_model
   meeting_api -->|"JDBC"| postgres
   meeting_api -->|"HTTPS"| object_store
   meeting_api -->|"HTTP"| livekit

@@ -36,6 +36,7 @@ system meetings  # capture → transcribe → record; owns the raw transcript
   data-asset bm-status [writers: meeting-api]
   data-asset u-meetings [writers: meeting-api]
   data-asset bot-commands [writers: meeting-api]
+  data-asset voice-dialog-tmpfs [writers: bot]
   database segments-table [writers: meeting-api]
   data-asset recording-blob [writers: bot, meeting-api]
   data-asset userdata-blob [writers: remote-browser, meeting-api]
@@ -172,6 +173,9 @@ edges:
   gateway -read-> recording-blob
   bot -call-> transcription  # audio -> first-party STT via TRANSCRIPTION_SERVICE_URL
   bot -read-> bot-commands  # SUBSCRIBE acts.v1 commands
+  bot -call-> elevenlabs-realtime  # One authenticated WebSocket sends captured Teams PCM and receives provisional and timed confirmed transcripts
+  bot -call-> signal-model  # Classify whether a finalized Teams utterance is addressed to James, with up to three preceding utterances
+  bot -write-> voice-dialog-tmpfs  # Atomically publish or clear the local confirmation conversation
   meeting-api -write-> bm-status  # PUBLISH status
   meeting-api -write-> u-meetings  # PUBLISH per-user status
   meeting-api -write-> bot-commands  # PUBLISH leave/reconfigure/chat_send

@@ -268,7 +268,7 @@ native_meeting_id)` keying a 0.10 client uses is served by the 0.12 core:
 | `POST /transcripts/{platform}/{native_meeting_id}/share` | **Aliased** to the moved `POST /meetings/{platform}/{native_meeting_id}/share` mint. The response is the capability-token share (`{id, token, mode, expires_at}`), not the 0.10 public-URL `TranscriptShareResponse` — the public-URL-share backend is not in the 0.12 core. |
 | `GET /recordings/{recording_id}/media/{media_file_id}/download` | **Aliased** to the `.../raw` master byte stream (Range-capable). |
 | `GET /bots/{platform}/{native_meeting_id}/chat` | **Yes** — the chat the bot captured in your newest owned meeting on that link, oldest first, as `{messages: [{sender, text, timestamp, is_from_bot}]}` (`timestamp` in epoch milliseconds). It is the transcript's `source: "chat"` segments, so it holds only what the platform's chat reader captured (Google Meet and Jitsi). `is_from_bot` is always `false`; the bot's own lines are not captured. Each new line also arrives live over `/ws` as `{"type": "chat_message", "meeting": {id, native_id, platform}, sender, text, timestamp, is_from_bot}`. |
-| `POST /bots/{platform}/{native_meeting_id}/chat` | **Yes, on Google Meet and Jitsi** — body `{"text": "…"}`, at most 2000 characters; only the meeting's owner can send. Hands the line to your bot in that meeting and answers `200 {"status": "queued", "request_id", "meeting_id", "native_meeting_id"}`: the bot received it. Whether the line then showed in the meeting's chat is read with `request_id` from the route below. `404` with no live meeting, `409` before the bot is admitted or when no bot is listening, `429` past 10 messages in 10 seconds to one meeting (whoever sends them; the `Retry-After` header says when to retry, and nothing was sent), `422` for empty or too-long `text`, an unknown platform, or a platform whose bot cannot send chat (Zoom, Teams), `503` when the command bus is down (nothing was sent, retry). |
+| `POST /bots/{platform}/{native_meeting_id}/chat` | **Yes, on Google Meet, Jitsi and Teams in this branch** — body `{"text": "…"}`, at most 2000 characters; only the meeting's owner can send. Hands the line to your bot in that meeting and answers `200 {"status": "queued", "request_id", "meeting_id", "native_meeting_id"}`: the bot received it. Whether the line then showed in the meeting's chat is read with `request_id` from the route below. `404` with no live meeting, `409` before the bot is admitted or when no bot is listening, `429` past 10 messages in 10 seconds to one meeting (whoever sends them; the `Retry-After` header says when to retry, and nothing was sent), `422` for empty or too-long `text`, an unknown platform, or a platform whose bot cannot send chat (Zoom), `503` when the command bus is down (nothing was sent, retry). |
 | `GET /bots/{platform}/{native_meeting_id}/chat/{request_id}` | **Yes** — whether one line sent with the route above posted: `{"request_id", "status", "reason"?, "meeting_id", "native_meeting_id"}`. `status` is `queued` until the bot reports, then `posted` once the line shows in the meeting's chat, or `failed` with `reason` (`no_composer`: no chat box; `not_landed`: sent but never appeared; `no_chat_api` or `page_error`: the page could not send; `unsupported_platform`; `empty_text`; `unknown`). A line still `queued` 60 seconds after it was sent reads `unconfirmed`: the bot's answer is not coming (a bot older than this release never answers). Only the sender can read it, for one hour; any other id, or this one under another meeting, is `404`. |
 | `POST /meetings/{meeting_id}/transcribe` | **Not implemented** — no on-demand re-transcribe backend in the 0.12 core. |
 
@@ -441,6 +441,50 @@ Both forms return the meeting record alongside its `segments` — `id`, `platfor
 `recordings`, and the full `data` detail. `404` for an unknown record or one you don't own.
 
 ## Manage the bot
+
+### Teams voice output with ElevenLabs (local branch)
+
+Set `ELEVENLABS_API_KEY` and `ELEVENLABS_VOICE_ID` in the ignored Lite `.env` before starting
+the instance. Start a Teams bot with `"voice_agent_enabled": true` in the `POST /bots` body.
+Once the bot is admitted, send the text with the same owner's Vexa API key:
+
+```bash
+curl -X POST "$API_BASE/bots/teams/$MEETING_ID/speak" \
+  -H "X-API-Key: $API_KEY" -H "Content-Type: application/json" \
+  -d '{"text":"Bonjour, ceci est un test de prise de parole."}'
+```
+
+Only the submitted phrase is sent to ElevenLabs for synthesis. Transcription uses its own backend.
+The endpoint accepts up to 500 characters and returns HTTP 202 when queued. Confirm audible
+playback in Teams. The bot needs permission to unmute in Teams.
+
+A Teams bot started with `voice_agent_enabled` also accepts directly addressed French requests
+from the live transcript. Say “James, résume la discussion”, “James, quelles décisions a-t-on prises ?”
+or “James, quelles sont les actions ?”. It restates what it understood and waits for
+“Oui, James” before preparing the reply and raising its hand. “Non, James” cancels the
+request, as does 90 seconds without confirmation. An addressed written message still
+gets its reply directly in the chat without a separate confirmation.
+The local dashboard's preset buttons use the same spoken confirmation flow. To start a
+preset through the API, send `{"use_case":"decisions"}`, `{"use_case":"actions"}`, or
+`{"use_case":"recap"}` to the same `POST …/speak` endpoint. Send one preset per request.
+The local dashboard opens a temporary conversation for the pending request. Text replies can
+correct the interpretation, confirm it or cancel it. Corrections restart the confirmation window.
+Once the hand is up, it speaks after two seconds of quiet
+detected in the remote audio. “Oui, James” lets it speak as soon as the transcript recognizes
+the approval. “Non, James” cancels. If James is still waiting 10 seconds after raising its hand, it drops
+the hand and posts the prepared answer in the meeting chat, provided Teams gives it write access.
+ElevenLabs Flash v2.5 streams speech as PCM. When Scribe is selected, the Teams audio
+streams separately to Scribe v2 Realtime. James reacts to confirmed transcripts.
+
+### Teams chat with James (local branch)
+
+A voice-enabled Teams bot opens the meeting chat and captures new messages when Teams gives
+it access. Type `James, quelles décisions a-t-on prises ?` to get a written reply based on the
+meeting's recent transcript. The reply does not use the microphone or ElevenLabs synthesis.
+An actual Teams mention can also work when the client exposes James in its mention picker.
+The standard bot chat API can send an explicit line; its delivery check uses the Teams message list.
+
+
 
 ```bash Change the language — PUT /bots/{platform}/{native_meeting_id}/config
 curl -X PUT "$API_BASE/bots/google_meet/abc-defg-hij/config" \

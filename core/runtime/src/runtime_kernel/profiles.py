@@ -358,6 +358,11 @@ def default_registry() -> ProfileRegistry:
             "BOT_SPEAKER_MAX_BUFFER_SEC",
             "BOT_SPEAKER_IDLE_TIMEOUT_SEC",
             "BOT_SPEAKER_MIN_FINAL_AUDIO_SEC",
+            "ELEVENLABS_API_KEY",
+            "ELEVENLABS_REALTIME_STT",
+            "ELEVENLABS_VOICE_ID",
+            "VEXA_JEV_API_KEY",
+            "VEXA_JEV_OPENROUTER_KEY",
             "BOT_STT_TIMEOUT_SEC",
             "BOT_TRANSCRIPTION_LATENCY",
             "BOT_STT_CONFIDENCE_FILTER",
@@ -389,7 +394,8 @@ def default_registry() -> ProfileRegistry:
                     image=browser_image,
                     command=None,
                     # A meeting bot joins DOCKER_NETWORK (meeting-api for its callbacks and uploads,
-                    # redis for its streams) and is given no model credential.
+                    # redis for its streams). Only explicitly configured Jev credentials
+                    # are forwarded for optional voice-request detection.
                     labels={CLASS_LABEL: "bot"},
                     # The node an attempt ran on, for the join retry's placement (k8s only).
                     node_name_env=NODE_NAME_ENV,

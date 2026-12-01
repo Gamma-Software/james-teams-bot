@@ -22,7 +22,10 @@
  * terminal `failed` (join_failure) rather than crashing the root — same disposability as the
  * lazy redis connect.
  */
+import { randomUUID } from 'node:crypto';
+import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createClient } from 'redis';
+import WebSocket from 'ws';
 import { isMixedLanePlatform, loadInvocation, InvocationError, speakerStreamConfigFromEnv, withLatencyProfile, type Invocation } from './config.js';
 import type { Act, LifecycleEvent, TranscriptSegment } from './contracts.js';
 import { createOrchestrator } from './orchestrator.js';
@@ -31,7 +34,10 @@ import { createRedisTranscriptSink, redisClientFrom } from './adapters/transcrip
 import { createRedisActsSource, redisActsClientFrom } from './adapters/acts-redis.js';
 import { createBrowserJoinDriver } from './join-driver.js';
 import { createBotPipeline, createLivePipeline, createTranscribe, languageControlFrom, serr, type BotPipeline } from './pipeline.js';
-import { languageActHandler, observationOf, summarize, type LanguageObservation } from './transcription-language.js';
+import { createVoiceTurn } from './voice-turn.js';
+import { createJevAddressDetector } from './jev-address.js';
+import { createElevenLabsRealtimePipeline } from './elevenlabs-realtime.js';
+import { languageActHandler, observationOf, pinnedLanguage, summarize, type LanguageObservation } from './transcription-language.js';
 import { createBotRecordingSink } from './recording.js';
 import { createCaptureSignalRecorder, startBotLogSidecar, wrapTranscribeWithTap, wrapTranscriptWithSnapshot, type CaptureSignalRecorder } from './telemetry.js';
 import { uploadSignalTapes } from './signal-upload.js';
@@ -39,7 +45,7 @@ import { uploadJoinFailureScreenshot } from './join-screenshot.js';
 import { describeGaps, mergeDegraded, transcriptGapsReport } from './transcript-gaps.js';
 import { createSttFaultReporter } from './stt-faults.js';
 import { withNavigationRefusal } from './meeting-navigation.js';
-import { launchBrowser, startCaptureBridge, startRecording, restartMixedCapture, createSpeakController, createChatSender, type BrowserSession } from './capture-bridge.js';
+import { launchBrowser, startCaptureBridge, startRecording, restartMixedCapture, createSpeakController, createChatSender, createTeamsHandController, startTeamsChatReader, type BrowserSession } from './capture-bridge.js';
 import { createActDispatch } from './act-dispatch.js';
 import { createDeafLaneMonitor, createRemoteAudioActivityTap, deafLaneFault, createSilenceAlonenessSource, resolveAloneSilenceWindowMs } from './aloneness.js';
 import { installSignalHandlers } from './signals.js';
@@ -232,6 +238,7 @@ export async function main(env: NodeJS.ProcessEnv = process.env): Promise<number
   // that no longer exists by then.
   const snapshot = signalRecorder ? wrapTranscriptWithSnapshot<TranscriptSegment, TranscriptSink>(liveTranscript, signalRecorder.transcriptPath) : null;
   const transcript: TranscriptSink = snapshot ?? liveTranscript;
+  let voiceTurn: ReturnType<typeof createVoiceTurn> | undefined;
   // Counts STT failures across the meeting so the terminal lifecycle event can carry WHY a
   // transcript is short or empty, instead of leaving it indistinguishable from a silent room.
   const sttFaults = createSttFaultReporter();
@@ -338,12 +345,87 @@ export async function main(env: NodeJS.ProcessEnv = process.env): Promise<number
   } else try {
     session = await launchBrowser(inv);                                   // L4 (O6/VM)
     join = withNavigationRefusal(createBrowserJoinDriver(session.page, inv), session.navigation);
-    botPipeline = createBotPipeline(inv, transcript, {
+    const speak = createSpeakController(session.page, inv);
+    const chat = createChatSender(session.page, inv);
+    const voiceActivity = inv.platform === 'teams' && inv.voiceAgentEnabled ? createRemoteAudioActivityTap() : undefined;
+    if (inv.platform === 'teams' && inv.voiceAgentEnabled) {
+      const setHand = createTeamsHandController(session.page);
+      const dialogPath = /^\d+$/.test(String(meetingId)) ? `/dev/shm/vexa-voice-dialog-${meetingId}.json` : undefined;
+      const detectAddress = createJevAddressDetector(env, (message) => console.warn(`[bot] Jev: ${message}`));
+      voiceTurn = createVoiceTurn({
+        activity: voiceActivity,
+        detectAddress,
+        onConfirmation: (status) => console.info(`[bot] Teams voice confirmation: ${status}`),
+        onDialog(dialog) {
+          if (!dialogPath) return;
+          const temporary = `${dialogPath}.${randomUUID()}`;
+          try {
+            if (dialog) {
+              writeFileSync(temporary, JSON.stringify(dialog), {mode: 0o600, flag: 'wx'});
+              renameSync(temporary, dialogPath);
+            } else {
+              rmSync(dialogPath, {force: true});
+            }
+          } catch {
+            try { rmSync(temporary, {force: true}); } catch { /* best effort */ }
+            console.warn('[bot] Could not publish the temporary voice dialogue');
+          }
+        },
+        async setHand(raised) {
+          const result = await setHand(raised);
+          console.info(`[bot] Teams hand ${raised ? 'raise' : 'lower'}: ${result}`);
+          return result !== 'unavailable';
+        },
+        speak: (text) => speak.speak(text),
+        async sendChat(text) {
+          const result = await chat.send(text);
+          if (result.sent) console.info('[bot] Teams voice turn answered in chat after timeout');
+          else console.warn(`[bot] Teams voice turn chat fallback failed: ${result.reason}`);
+        },
+        onError: (error) => console.error(`[bot] voice turn failed: ${String(error)}`),
+      });
+    }
+    const elevenKey = env.ELEVENLABS_API_KEY?.trim();
+    const selectableStt = inv.platform === 'teams' && inv.voiceAgentEnabled && transcribing
+      && env.ELEVENLABS_REALTIME_STT === '1';
+    let localWhisperUrl: string | undefined;
+    if (selectableStt) {
+      try {
+        const preference = JSON.parse(readFileSync('/var/lib/vexa/state/teams-voice-stt.json', 'utf8'));
+        if (preference.provider === 'whisper_local' && typeof preference.url === 'string'
+            && /^http:\/\/[a-z0-9-]+:8000$/.test(preference.url)) localWhisperUrl = preference.url;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+          console.warn('[bot] Could not read the local Teams transcription preference');
+        }
+      }
+    }
+    const batchInvocation: Invocation = localWhisperUrl
+      ? {...inv, transcriptionServiceUrl: localWhisperUrl, transcriptionServiceToken: 'local-whisper',
+        transcriptionServiceOwner: undefined, transcriptionModel: undefined}
+      : inv;
+    let localWhisperConfirmed = false;
+    if (localWhisperUrl) console.info('[bot] Teams STT: Whisper local selected');
+    const liveSink: TranscriptSink = {
+      publish(segment) {
+        if (localWhisperUrl && !localWhisperConfirmed && segment.completed && segment.text.trim()) {
+          localWhisperConfirmed = true;
+          console.info('[bot] Teams STT: Whisper local confirmed');
+        }
+        if (voiceTurn) void voiceTurn.accept(segment).catch((error) => {
+          console.error(`[bot] voice turn failed: ${String(error)}`);
+        });
+        return transcript.publish(segment);
+      },
+      retract: transcript.retract?.bind(transcript),
+      progress: transcript.progress?.bind(transcript),
+    };
+    const batchPipeline = () => createBotPipeline(batchInvocation, liveSink, {
       // When recording, every STT round-trip is teed to <session>.stt.jsonl (the capture/STT/assembly
       // bisect); every settled one also tells the deaf-lane guard the lane is alive.
       transcribe: deafLane.watch(signalRecorder
-        ? wrapTranscribeWithTap(createTranscribe(inv, languageControl), signalRecorder.path)
-        : createTranscribe(inv, languageControl)),
+        ? wrapTranscribeWithTap(createTranscribe(batchInvocation, languageControl), signalRecorder.path)
+        : createTranscribe(batchInvocation, languageControl)),
       languageControl,
       config: speakerStreamConfig,
       // Every STT fault is counted and carried out on the terminal lifecycle event (see
@@ -360,6 +442,15 @@ export async function main(env: NodeJS.ProcessEnv = process.env): Promise<number
         } catch { /* an observation must never disturb the meeting */ }
       },
     });
+    const realtimeTeams = inv.platform === 'teams' && transcribing
+      && env.ELEVENLABS_REALTIME_STT === '1' && !!elevenKey && !localWhisperUrl;
+    botPipeline = realtimeTeams ? createElevenLabsRealtimePipeline(liveSink, {
+      connect: (url) => new WebSocket(url, {headers: {'xi-api-key': elevenKey!}, maxPayload: 1_048_576}),
+      language: () => pinnedLanguage(languageControl.get()),
+      fallback: batchPipeline,
+      settled: () => deafLane.noteTranscribe(),
+      log: (message) => console.info(`[bot] ElevenLabs STT: ${message}`),
+    }) : batchPipeline();
     // Defer the page-side capture start to pipeline.start(): the orchestrator calls it AFTER
     // admission (orchestrator.ts:125), on the LIVE meeting page — where addInitScript has injected
     // window.VexaBrowserUtils and the participant <audio> elements exist. Starting it at launch ran
@@ -375,7 +466,15 @@ export async function main(env: NodeJS.ProcessEnv = process.env): Promise<number
     // speaker, the wall clock is the timing (epoch seconds, like the audio lanes), and
     // `completed` is immediate — a chat line has no draft phase.
     let chatSeq = 0;
+    let replyingInChat = false;
     const publishChat = (sender: string, text: string): void => {
+      if (inv.platform === 'teams' && sender.trim().toLowerCase() === inv.botName.trim().toLowerCase()) return;
+      const reply = inv.platform === 'teams' ? voiceTurn?.replyToChat(text) : undefined;
+      if (reply && !replyingInChat) {
+        replyingInChat = true;
+        void chat.send(reply).catch((error) => console.error(`[bot] Teams chat reply failed: ${String(error)}`))
+          .finally(() => { replyingInChat = false; });
+      }
       const nowMs = Date.now();
       void transcript.publish({
         segment_id: `${inv.connectionId ?? 'session'}:chat:${nowMs}:${chatSeq++}`,
@@ -395,7 +494,15 @@ export async function main(env: NodeJS.ProcessEnv = process.env): Promise<number
     // each failure surfaces LOUD via onFault (console with a full-fidelity serr(e)) instead of
     // throwing into the orchestrator's leave-on-fail backstop (which would hang the bot up).
     pipeline = createLivePipeline({
-      startCapture: () => startCaptureBridge(sess.page, inv, bp, signalRecorder?.sink, publishChat, remoteAudioActivity),   // on the live meeting page
+      startCapture: async () => {
+        const stopCapture = await startCaptureBridge(
+          sess.page, inv, bp, signalRecorder?.sink, publishChat, remoteAudioActivity, voiceActivity, realtimeTeams,
+        );
+        if (inv.platform === 'teams' && inv.voiceAgentEnabled) {
+          await startTeamsChatReader(sess.page).catch((error) => console.warn(`[bot] Teams chat reader unavailable: ${String(error)}`));
+        }
+        return stopCapture;
+      },
       startRecording: rec ? () => startRecording(sess.page, inv, rec) : undefined,          // MediaRecorder → recording.v1
       engine: bp,
       onFault: (stage, e) => {
@@ -407,8 +514,10 @@ export async function main(env: NodeJS.ProcessEnv = process.env): Promise<number
     // back to meeting-api on the signed stream, and `reconfigure` reaches the transcription-language
     // control.
     const inMeeting = createActDispatch({
-      speak: createSpeakController(session.page, inv),
-      chat: createChatSender(session.page, inv),
+      speak,
+      chat,
+      requestVoice: voiceTurn?.request,
+      voiceFeedback: voiceTurn?.feedback,
       report: (r) => liveTranscript.chatSendResult(r),
     });
     acts = teeActs(liveActs, { 'in-meeting': inMeeting, 'transcription-language': languageActs });
@@ -485,6 +594,7 @@ export async function main(env: NodeJS.ProcessEnv = process.env): Promise<number
     // teardown failure must not change the exit code). The orchestrator already stopped the pipeline
     // on a normal end; createLivePipeline.stop() is idempotent, and this also covers an early-exit
     // path that skipped the orchestrator's teardown. (#593)
+    await voiceTurn?.stop().catch(() => { /* best-effort */ });
     await pipeline.stop().catch(() => { /* best-effort */ });
     await signalRecorder?.close().catch(() => { /* best-effort */ });
     // The two teardown sidecars, written BEFORE the upload reads the directory. Both are

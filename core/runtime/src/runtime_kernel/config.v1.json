@@ -452,6 +452,44 @@
       ]
     },
     {
+      "key": "ELEVENLABS_API_KEY",
+      "class": "defaulted",
+      "default": "",
+      "secret": true,
+      "description": "Optional ElevenLabs credential for speech synthesis and realtime transcription in the meeting-bot profile",
+      "targets": ["lite"]
+    },
+    {
+      "key": "ELEVENLABS_REALTIME_STT",
+      "class": "defaulted",
+      "default": "0",
+      "description": "Set to 1 to stream Teams audio to ElevenLabs Scribe v2 Realtime, with the configured batch backend as a fallback",
+      "targets": ["lite"]
+    },
+    {
+      "key": "ELEVENLABS_VOICE_ID",
+      "class": "defaulted",
+      "default": "",
+      "description": "Voice ID used by meeting bots for ElevenLabs speech synthesis",
+      "targets": ["lite"]
+    },
+    {
+      "key": "VEXA_JEV_API_KEY",
+      "class": "defaulted",
+      "default": "",
+      "secret": true,
+      "description": "Optional TypeSafe key for classifying confirmed Teams speech addressed to James",
+      "targets": ["lite"]
+    },
+    {
+      "key": "VEXA_JEV_OPENROUTER_KEY",
+      "class": "defaulted",
+      "default": "",
+      "secret": true,
+      "description": "Optional alternate OpenRouter key for the same Jev decision model",
+      "targets": ["lite"]
+    },
+    {
       "key": "BOT_STT_TIMEOUT_SEC",
       "class": "defaulted",
       "default": "(unset — bot default 90)",

@@ -79,6 +79,10 @@ STORAGE_PUBLISHED := ""|vexa-access-key|vexa-secret-key|minioadmin|changeme|chan
 # model (WHISPER_MODEL=Systran/faster-whisper-small.en) or a GPU image. The image is pinned by digest
 # (= fedirz/faster-whisper-server:latest-cpu, the last CPU build that project published); upstream
 # now publishes as speaches (ghcr.io/speaches-ai/speaches), which configures and loads models differently.
+STT_PROVIDER     ?= whisper
+ELEVENLABS_REALTIME_STT ?= $(if $(filter elevenlabs,$(STT_PROVIDER)),1,0)
+ELEVENLABS_STT_CONTAINER ?= vexa-lite-elevenlabs-stt
+ELEVENLABS_STT_TOKEN_FILE ?= $(ROOT)/.env.elevenlabs-stt-token
 LOCAL_STT        ?=
 WHISPER_CONTAINER ?= vexa-lite-whisper
 WHISPER_IMAGE    ?= fedirz/faster-whisper-server:latest-cpu@sha256:760e5e43d427dc6cfbbc4731934b908b7de9c7e6d5309c6a1f0c8c923a5b6030
@@ -136,9 +140,9 @@ preflight:
 ## keeps every object, and the new root reads buckets the old one created. Values are never printed.
 storage-up: preflight
 	@set -e; \
-	envv() { grep -E "^$$1=" $(ENV_FILE) 2>/dev/null | head -1 | cut -d= -f2- | sed -E 's/[[:space:]]+#.*$$//; s/[[:space:]]+$$//'; }; \
+	envv() { grep -E "^$$1=" "$(ENV_FILE)" 2>/dev/null | head -1 | cut -d= -f2- | sed -E 's/[[:space:]]+#.*$$//; s/[[:space:]]+$$//'; }; \
 	AK="$(MINIO_ACCESS_KEY)"; SK="$(MINIO_SECRET_KEY)"; \
-	if [ -z "$$AK" ] && [ -z "$$SK" ]; then sh $(ROOT)/deploy/lite/storage-credentials.sh $(ENV_FILE); AK=$$(envv MINIO_ACCESS_KEY); SK=$$(envv MINIO_SECRET_KEY); fi; \
+	if [ -z "$$AK" ] && [ -z "$$SK" ]; then sh "$(ROOT)/deploy/lite/storage-credentials.sh" "$(ENV_FILE)"; AK=$$(envv MINIO_ACCESS_KEY); SK=$$(envv MINIO_SECRET_KEY); fi; \
 	case "$$AK" in $(STORAGE_PUBLISHED)) echo "  ✗ storage: MINIO_ACCESS_KEY is unset or published in the Vexa repository"; exit 1;; esac; \
 	case "$$SK" in $(STORAGE_PUBLISHED)) echo "  ✗ storage: MINIO_SECRET_KEY is unset or published in the Vexa repository"; exit 1;; esac; \
 	docker network inspect $(NETWORK) >/dev/null 2>&1 || docker network create $(NETWORK) >/dev/null; \
@@ -169,7 +173,7 @@ storage-up: preflight
 ## MinIO on the old volume from a locally present image (LEGACY_MINIO_IMAGE); stops clearly without one.
 migrate-storage: preflight storage-up
 	@set -e; \
-	envv() { grep -E "^$$1=" $(ENV_FILE) 2>/dev/null | head -1 | cut -d= -f2- | sed -E 's/[[:space:]]+#.*$$//; s/[[:space:]]+$$//'; }; \
+	envv() { grep -E "^$$1=" "$(ENV_FILE)" 2>/dev/null | head -1 | cut -d= -f2- | sed -E 's/[[:space:]]+#.*$$//; s/[[:space:]]+$$//'; }; \
 	IMAGE_TAG=$$(envv IMAGE_TAG); IMAGE_TAG=$${IMAGE_TAG:-v012}; \
 	IMG=$$(docker image inspect $(LOCAL_TAG) >/dev/null 2>&1 && echo $(LOCAL_TAG) || echo $(DOCKERHUB_USER)/$(IMAGE_NAME):$$IMAGE_TAG); \
 	AK="$(MINIO_ACCESS_KEY)"; AK=$${AK:-$$(envv MINIO_ACCESS_KEY)}; SK="$(MINIO_SECRET_KEY)"; SK=$${SK:-$$(envv MINIO_SECRET_KEY)}; \
@@ -178,9 +182,9 @@ migrate-storage: preflight storage-up
 	LEGACY_SECRET_KEY="$(LEGACY_MINIO_SECRET_KEY)" LEGACY_BUCKET=$(LEGACY_MINIO_BUCKET) \
 	TARGET_ENDPOINT=http://$(STORAGE_CONTAINER):9000 TARGET_ACCESS_KEY="$$AK" \
 	TARGET_SECRET_KEY="$$SK" TARGET_BUCKET=$(MINIO_BUCKET) STORAGE_VOLUME=$(STORAGE_VOLUME) \
-	RUN_IMAGE="$$IMG" RUN_PYTHON=/opt/venvs/meeting/bin/python TOOLS_DIR=$(ROOT)/deploy/storage \
+	RUN_IMAGE="$$IMG" RUN_PYTHON=/opt/venvs/meeting/bin/python TOOLS_DIR="$(ROOT)/deploy/storage" \
 	NAME_PREFIX=$(APP_CONTAINER) RETRY_HINT="make -C deploy/lite migrate-storage" COPY_ARGS="$(COPY_ARGS)" \
-	$(ROOT)/deploy/storage/migrate-from-minio.sh
+	"$(ROOT)/deploy/storage/migrate-from-minio.sh"
 
 ## up — a bridge network, postgres + storage sidecars (by name), then the all-in-one container with
 ## only the front doors published. Internal services live on the container's own loopback.
@@ -227,10 +231,34 @@ migrate-storage: preflight storage-up
 ## Note this recipe does NOT `-e` the spawn-default flags (TRANSCRIBE_ENABLED/RECORDING_ENABLED);
 ## they ride `--env-file`, where an empty value must keep the default. That is enforced in code
 ## (bot_spawn/env_flags.py), not here — compose's `${VAR:-true}` has no `--env-file` equivalent.
-up: preflight storage-up
+.PHONY: elevenlabs-stt
+elevenlabs-stt: preflight
+	@set -e; \
+	key=$$(sed -n 's/^ELEVENLABS_API_KEY=//p' "$(ENV_FILE)" | head -1); \
+	test -n "$$key" || { echo "ELEVENLABS_API_KEY is required in $(ENV_FILE)"; exit 1; }; \
+	if [ ! -s "$(ELEVENLABS_STT_TOKEN_FILE)" ]; then \
+		(umask 077; openssl rand -hex 32 > "$(ELEVENLABS_STT_TOKEN_FILE)"); \
+	fi; \
+	docker network inspect $(NETWORK) >/dev/null 2>&1 || docker network create $(NETWORK) >/dev/null; \
+	tag=$$(sed -n 's/^IMAGE_TAG=//p' "$(ENV_FILE)" | head -1); \
+	image=$$(docker image inspect $(LOCAL_TAG) >/dev/null 2>&1 && echo $(LOCAL_TAG) || echo $(DOCKERHUB_USER)/$(IMAGE_NAME):$${tag:-v012}); \
+	docker rm -f $(ELEVENLABS_STT_CONTAINER) >/dev/null 2>&1 || true; \
+	ELEVENLABS_API_KEY="$$key" VEXA_ELEVENLABS_STT_TOKEN="$$(cat "$(ELEVENLABS_STT_TOKEN_FILE)")" \
+		docker run -d --name $(ELEVENLABS_STT_CONTAINER) --network $(NETWORK) --restart unless-stopped \
+		-e ELEVENLABS_API_KEY -e VEXA_ELEVENLABS_STT_TOKEN \
+		-v "$(ROOT)/deploy/lite/bin/elevenlabs-stt.py:/srv/elevenlabs_stt.py:ro" \
+		--entrypoint /opt/venvs/meeting/bin/python "$$image" \
+		-m uvicorn elevenlabs_stt:app --app-dir /srv --host 0.0.0.0 --port 8000 >/dev/null; \
+	for attempt in $$(seq 1 15); do \
+		if docker exec $(ELEVENLABS_STT_CONTAINER) curl -fs -o /dev/null http://127.0.0.1:8000/health; then exit 0; fi; \
+		sleep 1; \
+	done; \
+	echo "ElevenLabs transcription adapter failed to start"; exit 1
+
+up: preflight storage-up $(if $(filter elevenlabs,$(STT_PROVIDER)),elevenlabs-stt)
 	@set -e; \
 	docker network inspect $(NETWORK) >/dev/null 2>&1 || docker network create $(NETWORK) >/dev/null; \
-	envv() { grep -E "^$$1=" $(ENV_FILE) 2>/dev/null | head -1 | cut -d= -f2- | sed -E 's/[[:space:]]+#.*$$//; s/[[:space:]]+$$//'; }; \
+	envv() { grep -E "^$$1=" "$(ENV_FILE)" 2>/dev/null | head -1 | cut -d= -f2- | sed -E 's/[[:space:]]+#.*$$//; s/[[:space:]]+$$//'; }; \
 	ADMIN_TK=$$(envv ADMIN_TOKEN); \
 	case "$$ADMIN_TK" in $(ADMIN_PUBLISHED)) \
 		ADMIN_TK=$$(openssl rand -hex 32); \
@@ -253,7 +281,7 @@ up: preflight storage-up
 			echo "  Minted a database password into $(ENV_FILE) (DB_PASSWORD)";; \
 	esac; \
 	CLAUDE_CREDS="$$HOME/.claude/.credentials.json"; \
-	if [ -f "$$CLAUDE_CREDS" ]; then \
+	if [ "$(MOUNT_HOST_CLAUDE)" != 0 ] && [ -f "$$CLAUDE_CREDS" ]; then \
 		echo "  Detected Claude subscription credentials — mounting the credential file into the container"; \
 		CLAUDE_MOUNT="-v $$CLAUDE_CREDS:/var/lib/vexa/host-claude/.credentials.json:ro -e HOST_CLAUDE_CREDENTIALS=/var/lib/vexa/host-claude/.credentials.json"; \
 	else \
@@ -276,30 +304,33 @@ up: preflight storage-up
 	done; \
 	[ "$$PW_SET" = 1 ] || { echo "  ✗ PostgreSQL: could not set the database password (is $(PG_CONTAINER) still initialising?)"; exit 1; }; \
 	echo "  ✓ PostgreSQL ready"; \
-	if [ -n "$(LOCAL_STT)" ]; then \
+	if [ "$(STT_PROVIDER)" = elevenlabs ]; then \
+		TX_URL=http://$(ELEVENLABS_STT_CONTAINER):8000; TX_TOKEN=$$(cat "$(ELEVENLABS_STT_TOKEN_FILE)"); \
+	elif [ -n "$(LOCAL_STT)" ]; then \
 		echo "Starting local CPU STT ($(WHISPER_CONTAINER), $(WHISPER_MODEL))..."; \
 		if ! docker ps -q -f name=$(WHISPER_CONTAINER) | grep -q .; then \
 			docker rm -f $(WHISPER_CONTAINER) 2>/dev/null || true; \
 			docker run -d --name $(WHISPER_CONTAINER) --network $(NETWORK) --restart unless-stopped \
 				-e WHISPER__MODEL=$(WHISPER_MODEL) -e WHISPER__INFERENCE_DEVICE=cpu -e WHISPER__TTL=-1 \
-				-p $(HOST_STT_PORT):8000 \
+				-p 127.0.0.1:$(HOST_STT_PORT):8000 \
 				$(WHISPER_IMAGE) > /dev/null; \
 		fi; \
 		echo "  Waiting for the STT model to load (up to 3 min)..."; \
 		for i in $$(seq 1 36); do curl -sf -o /dev/null http://localhost:$(HOST_STT_PORT)/health 2>/dev/null && break; sleep 5; done; \
-		TX_URL=http://$(WHISPER_CONTAINER):8000; TX_TOKEN=; \
+		TX_URL=http://$(WHISPER_CONTAINER):8000; TX_TOKEN=local-whisper; \
 		echo "  ✓ local STT ready — routing transcription to $$TX_URL (model $(WHISPER_MODEL))"; \
 	fi; \
 	echo "Starting Vexa Lite ($$IMG)..."; \
 	docker rm -f $(APP_CONTAINER) 2>/dev/null || true; \
 	docker run -d --name $(APP_CONTAINER) --shm-size=2g --network $(NETWORK) --restart unless-stopped \
 		--security-opt seccomp="$(ROOT)/core/runtime/src/runtime_kernel/seccomp-userns.json" \
-		--env-file $(ENV_FILE) \
+		--env-file "$(ENV_FILE)" \
 		-v $(STATE_VOLUME):/var/lib/vexa/state \
-		-p $(HOST_GATEWAY_PORT):8056 -p $(HOST_TERMINAL_PORT):3001 -p $(HOST_AGENT_PORT):8100 \
+		-p 127.0.0.1:$(HOST_GATEWAY_PORT):8056 -p 127.0.0.1:$(HOST_TERMINAL_PORT):3001 -p 127.0.0.1:$(HOST_AGENT_PORT):8100 \
 		-e DB_HOST=$(PG_CONTAINER) -e DB_PORT=5432 -e DB_NAME=vexa -e DB_USER=postgres -e DB_PASSWORD="$$DB_PW" \
 		-e ADMIN_API_TOKEN="$$ADMIN_TK" -e ADMIN_TOKEN="$$ADMIN_TK" \
 		-e TRANSCRIPTION_SERVICE_URL="$$TX_URL" -e TRANSCRIPTION_SERVICE_TOKEN="$$TX_TOKEN" \
+		-e ELEVENLABS_REALTIME_STT="$(ELEVENLABS_REALTIME_STT)" \
 		-e MINIO_ENDPOINT=$(STORAGE_CONTAINER):9000 -e MINIO_ACCESS_KEY="$$MINIO_AK" \
 		-e MINIO_SECRET_KEY="$$MINIO_SK" -e MINIO_BUCKET=$(MINIO_BUCKET) -e MINIO_SECURE=false \
 		-e VEXA_PUBLIC_API_URL=http://localhost:$(HOST_GATEWAY_PORT) \
@@ -309,7 +340,7 @@ up: preflight storage-up
 	echo "  Waiting for the gateway (up to 3 min)..."; \
 	for i in $$(seq 1 36); do curl -sf -o /dev/null http://localhost:$(HOST_GATEWAY_PORT)/health 2>/dev/null && break; sleep 5; done; \
 	echo "  ✓ Vexa Lite running"
-	@$(MAKE) --no-print-directory -f $(LITE_MAKEFILE) storage-where
+	@$(MAKE) --no-print-directory -f "$(LITE_MAKEFILE)" storage-where
 
 ## storage-where — report an explicit recording store without requiring Docker.
 storage-where:
@@ -354,7 +385,7 @@ test:
 ## A MinIO sidecar left by an older Lite (LEGACY_MINIO_CONTAINER) and its volume are not touched.
 down:
 	@echo "Stopping Vexa Lite..."
-	@docker rm -f $(APP_CONTAINER) $(PG_CONTAINER) $(STORAGE_CONTAINER) $(WHISPER_CONTAINER) 2>/dev/null || true
+	@docker rm -f $(APP_CONTAINER) $(PG_CONTAINER) $(STORAGE_CONTAINER) $(WHISPER_CONTAINER) $(ELEVENLABS_STT_CONTAINER) 2>/dev/null || true
 	@docker network rm $(NETWORK) 2>/dev/null || true
 	@echo "  ✓ Stopped (data volumes kept)"
 
@@ -382,7 +413,7 @@ stt-smoke:
 
 # ── Image build / publish ──────────────────────────────────────────────────────────────────────────
 build: preflight
-	docker build -f $(DOCKERFILE) -t $(LOCAL_TAG) $(CONTEXT)
+	docker build -f "$(DOCKERFILE)" -t $(LOCAL_TAG) "$(CONTEXT)"
 	@echo "Built $(LOCAL_TAG)"
 
 setup-builder:
@@ -391,16 +422,16 @@ setup-builder:
 
 push: setup-builder
 	docker buildx build --builder $(BUILDER_NAME) --platform $(PLATFORMS) \
-		-f $(DOCKERFILE) -t $(UNIQUE_DOCKERHUB_TAG) --push $(CONTEXT)
-	@echo "$(UNIQUE_TAG)" > $(LAST_TAG_FILE)
+		-f "$(DOCKERFILE)" -t $(UNIQUE_DOCKERHUB_TAG) --push "$(CONTEXT)"
+	@echo "$(UNIQUE_TAG)" > "$(LAST_TAG_FILE)"
 	$(call set_tag,dev,$(UNIQUE_TAG))
 
 build-and-push: push
 
 set-latest:
-	@T=$${TAG:-$$(cat $(LAST_TAG_FILE) 2>/dev/null)}; [ -n "$$T" ] || { echo "No TAG / .last-tag"; exit 1; }; \
+	@T=$${TAG:-$$(cat "$(LAST_TAG_FILE)" 2>/dev/null)}; [ -n "$$T" ] || { echo "No TAG / .last-tag"; exit 1; }; \
 	docker buildx imagetools create -t $(DOCKERHUB_USER)/$(IMAGE_NAME):latest $(DOCKERHUB_USER)/$(IMAGE_NAME):$$T
 
 set-dev:
-	@T=$${TAG:-$$(cat $(LAST_TAG_FILE) 2>/dev/null)}; [ -n "$$T" ] || { echo "No TAG / .last-tag"; exit 1; }; \
+	@T=$${TAG:-$$(cat "$(LAST_TAG_FILE)" 2>/dev/null)}; [ -n "$$T" ] || { echo "No TAG / .last-tag"; exit 1; }; \
 	docker buildx imagetools create -t $(DOCKERHUB_USER)/$(IMAGE_NAME):dev $(DOCKERHUB_USER)/$(IMAGE_NAME):$$T

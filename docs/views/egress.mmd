@@ -33,7 +33,10 @@ flowchart LR
   end
   transcription["transcription"]
   bot ==>|"audio -> tenant-hosted"| transcription
+  elevenlabs_realtime["ElevenLabs Scribe Realtime"]
+  bot ==>|"audio -> external-saas"| elevenlabs_realtime
   signal_model["signal model"]
+  bot ==>|"transcript -> external-saas"| signal_model
   signals_service ==>|"transcript -> external-saas"| signal_model
   model_provider["model provider"]
   model_proxy ==>|"transcript -> external-saas"| model_provider

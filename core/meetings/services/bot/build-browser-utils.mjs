@@ -95,6 +95,7 @@ import {
 } from ${JSON.stringify(JITSI)};
 import {
   createTeamsSpeakers,
+  createTeamsChat,
   createTeamsCaptions,
 } from ${JSON.stringify(TEAMS)};
 import {
@@ -129,6 +130,7 @@ const VexaBrowserUtils = {
   sendJitsiChatMessage,       // capture-bridge.ts createChatSender: acts.v1 chat_send on jitsi
   // ── teams lane (voice-level "blue-square" outline → speaker hints) ──
   createTeamsSpeakers,       // capture-bridge.ts: w.VexaBrowserUtils.createTeamsSpeakers
+  createTeamsChat,
   createTeamsCaptions,       // capture-bridge.ts: w.VexaBrowserUtils.createTeamsCaptions (live CC → diagnostics)
   // ── zoom lane (active-speaker DOM watcher → 'dom-active' naming hints) ──
   createZoomSpeakers,        // capture-bridge.ts: w.VexaBrowserUtils.createZoomSpeakers

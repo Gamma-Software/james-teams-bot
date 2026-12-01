@@ -21,7 +21,7 @@ Refusals, in the order they are checked:
     (``regime.LIVE_BOT_VERBS``). A line in the meeting speaks for the person, so only they, or a
     turn they are watching, send one.
   * ``422`` — the platform is not in the sealed ``Platform`` enum, its bot has no chat sender (only
-    ``google_meet`` and ``jitsi`` do), or the body is not an object carrying a non-blank string
+    ``google_meet``, ``jitsi`` and ``teams`` do), or the body is not an object carrying a non-blank string
     ``text`` of at most ``MAX_CHAT_CHARS`` characters (the sealed ``ChatSendRequest``).
   * ``404`` — the caller has no live meeting row for ``(platform, native_meeting_id)``.
   * ``409`` — there is a row, but its bot is not in the meeting (still booting or waiting in the
@@ -46,7 +46,9 @@ The status read answers the SENDER only, with the same scope and shared-turn rul
 from __future__ import annotations
 
 import json
+import os
 import math
+import re
 import time
 import uuid
 from typing import Any, Callable, Optional
@@ -61,11 +63,12 @@ from .stop_router import _SUPPORTED_PLATFORMS, CommandPublisher, _active_rows, _
 
 #: The platforms whose bot carries a chat sender (``services/bot`` ``createChatSender``). The others
 #: are in the ``Platform`` enum but nothing in their meeting would type the line.
-CHAT_PLATFORMS = frozenset({"google_meet", "jitsi"})
+CHAT_PLATFORMS = frozenset({"google_meet", "jitsi", "teams"})
 
 #: The longest line this route hands a bot. Meet and Jitsi chat lines are short; a bound here keeps
 #: a megabyte of text from being typed into somebody's meeting by one call.
 MAX_CHAT_CHARS = 2000
+_VOICE_USE_CASES = {"decisions", "actions", "recap"}
 
 #: A meeting takes at most this many chat posts in each ``CHAT_WINDOW_SEC``-second window. A person
 #: typing, or an agent answering in turn, stays far below it; a loop posting into the room does not.
@@ -122,11 +125,14 @@ class ChatRateLimit:
         return max(1, math.ceil((slot + 1) * self.window - now))
 
 
-async def _text_from(request: Request) -> str:
+async def _json_from(request: Request) -> Any:
     try:
-        body = await request.json()
+        return await request.json()
     except Exception:
-        raise HTTPException(status_code=422, detail="body must be JSON: {\"text\": \"…\"}")
+        raise HTTPException(status_code=422, detail="body must be JSON")
+
+
+def _text_from(body: Any) -> str:
     text = body.get("text") if isinstance(body, dict) else None
     if not isinstance(text, str) or not text.strip():
         raise HTTPException(status_code=422, detail="'text' must be a non-empty string")
@@ -145,6 +151,68 @@ def build_chat_router(repo: MeetingRepo, publisher: CommandPublisher,
     router = APIRouter()
     limit = rate_limit or ChatRateLimit(publisher)
     sends = ledger or ChatDeliveryLedger(publisher)
+
+    speak_path = "/bots/{platform}/{native_meeting_id}/speak"
+    speech_limit = ChatRateLimit(publisher, limit=1, window=10)
+    speech_limit.PREFIX = "speak:rate:meeting:"
+    feedback_limit = ChatRateLimit(publisher, limit=8, window=10)
+    feedback_limit.PREFIX = "voice_feedback:rate:meeting:"
+
+    @router.post(speak_path, status_code=202, dependencies=[Depends(live_bot_guard("POST", speak_path))])
+    async def speak(
+        platform: str,
+        native_meeting_id: str,
+        request: Request,
+        x_user_id: Optional[str] = Header(default=None),
+    ):
+        user_id = _resolve_user_id(x_user_id)
+        if platform != "teams":
+            raise HTTPException(status_code=422, detail="Voice output is available only for Teams")
+        body = await _json_from(request)
+        if isinstance(body, dict) and "dialog_id" in body:
+            dialog_id = body["dialog_id"]
+            revision = body.get("revision")
+            text = _text_from(body).strip()
+            if ("use_case" in body or not isinstance(dialog_id, str)
+                    or not re.fullmatch(r"[0-9a-f-]{36}", dialog_id)
+                    or type(revision) is not int or not 0 <= revision <= 2**53 - 1 or len(text) > 500):
+                raise HTTPException(status_code=422, detail="Invalid voice dialogue feedback")
+            act = {"action": "voice_feedback", "dialog_id": dialog_id, "revision": revision, "text": text}
+        elif isinstance(body, dict) and "use_case" in body:
+            use_case = body["use_case"]
+            if "text" in body or not isinstance(use_case, str) or use_case not in _VOICE_USE_CASES:
+                raise HTTPException(status_code=422, detail="Provide one supported voice use case")
+            act = {"action": "voice_request", "use_case": use_case}
+        else:
+            text = _text_from(body)
+            if len(text) > 500:
+                raise HTTPException(status_code=422, detail="Speech is limited to 500 characters")
+            act = {"action": "speak", "text": text}
+        rows = await _active_rows(repo, user_id, platform, native_meeting_id)
+        if not rows:
+            raise HTTPException(status_code=404, detail="No active meeting for this bot")
+        meeting = rows[0]
+        data = meeting.get("data") or {}
+        if meeting.get("status") not in _IN_MEETING_STATUSES or data.get("stop_requested"):
+            raise HTTPException(status_code=409, detail="The bot must be in the meeting to speak")
+        if data.get("voice_agent_enabled") is not True:
+            raise HTTPException(status_code=409, detail="Enable voice_agent_enabled when starting the bot")
+        if not all(os.getenv(key, "").strip() for key in ("ELEVENLABS_API_KEY", "ELEVENLABS_VOICE_ID")):
+            raise HTTPException(status_code=503, detail="ElevenLabs key and voice ID are required")
+        try:
+            command_limit = feedback_limit if act["action"] == "voice_feedback" else speech_limit
+            retry_after = await command_limit.take(meeting["id"])
+            if retry_after is not None:
+                raise HTTPException(status_code=429, detail="Speech rate limit reached",
+                                    headers={"Retry-After": str(retry_after)})
+            receivers = await publisher.publish(leave_command_channel(meeting["id"]), json.dumps(act))
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail="Bot command bus unavailable") from exc
+        if isinstance(receivers, int) and receivers <= 0:
+            raise HTTPException(status_code=409, detail="The bot is not listening for speech commands")
+        return {"status": "queued", "meeting_id": meeting["id"]}
 
     @router.post("/bots/{platform}/{native_meeting_id}/chat",
                  dependencies=[Depends(live_bot_guard("POST", "/bots/{platform}/{native_meeting_id}/chat"))])
@@ -171,7 +239,7 @@ def build_chat_router(repo: MeetingRepo, publisher: CommandPublisher,
                     f"supported: {', '.join(sorted(CHAT_PLATFORMS))}"
                 ),
             )
-        text = await _text_from(request)
+        text = _text_from(await _json_from(request))
 
         rows = await _active_rows(repo, user_id, platform, native_meeting_id)
         if not rows:

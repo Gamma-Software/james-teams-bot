@@ -455,6 +455,7 @@ async def request_bot(
     task: Optional[str] = None,
     transcription_tier: str = "realtime",
     recording_enabled: bool = False,
+    voice_agent_enabled: bool = False,
     transcribe_enabled: bool = True,
     automatic_leave: Optional[dict] = None,
     continue_meeting: bool = False,
@@ -851,6 +852,8 @@ async def request_bot(
             meeting_data["constructed_meeting_url"] = constructed_url
         meeting_data["transcribe_enabled"] = transcribe_enabled
         meeting_data["recording_enabled"] = recording_enabled
+        if voice_agent_enabled:
+            meeting_data["voice_agent_enabled"] = True
         # The setting the bot runs with, and which tier chose it. meeting-api is its one writer:
         # here, and on every accepted live change (lifecycle/reconfigure_router.py).
         meeting_data["transcription_language"] = transcription_language
@@ -975,6 +978,7 @@ async def request_bot(
         transcription_service_owner=("customer" if configured.get("url") and configured.get("provider") == "customer"
                                      else None),
         recording_enabled=recording_enabled,
+        voice_agent_enabled=True if voice_agent_enabled else None,
         capture_modes=(["audio", "video"] if recording_enabled else None),
         # O-TEL-1: the tape is INDEPENDENT of recording_enabled — a meeting the user never asked to
         # record still yields a fixture. Both ride the same upload endpoint below.

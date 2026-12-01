@@ -16,6 +16,7 @@ export interface TeamsChatMessage { sender: string; text: string }
 
 export interface TeamsChatOptions {
   log?: (m: string) => void;
+  skipInitialMessages?: boolean;
   onMessage: (msg: TeamsChatMessage) => void;
 }
 
@@ -68,7 +69,7 @@ const TEXT_SELECTORS = [
 export function createTeamsChat(opts: TeamsChatOptions): TeamsChat {
   const log = opts.log || (() => {});
   const seenNodes = new WeakSet<Element>();
-  const seenHashes = new Set<string>();
+  const seenIds = new Set<string>();
   const recent: TeamsChatMessage[] = [];
   let matchedContainer: string | null = null;
   let container: Element | null = null;
@@ -136,24 +137,26 @@ export function createTeamsChat(opts: TeamsChatOptions): TeamsChat {
       return `${e.tagName.toLowerCase()}${tid ? '[tid=' + tid + ']' : ''}${cls ? '.' + cls : ''}${aria ? '[al=' + aria.slice(0, 30) + ']' : ''}${t ? ' »' + t : ''}`;
     });
 
-  const emit = (node: Element) => {
+  const emit = (node: Element, historical: boolean) => {
     if (seenNodes.has(node)) return;
-    seenNodes.add(node);
     const msg = extract(node);
     if (!msg) return;
-    const hash = `${msg.sender} ${msg.text}`;
-    if (seenHashes.has(hash)) return; // virtualized list re-renders the same item on scroll
-    seenHashes.add(hash);
+    seenNodes.add(node);
+    const id = node.getAttribute('data-mid') || node.closest('[data-mid]')?.getAttribute('data-mid') || node.id;
+    if (id && seenIds.has(id)) return; // virtualized list re-renders the same message
+    if (id) seenIds.add(id);
+    if (seenIds.size > 500) seenIds.delete(seenIds.values().next().value!);
+    if (historical) return;
     recent.push(msg);
     if (recent.length > 30) recent.shift();
     log(`chat ${msg.sender}: ${msg.text.slice(0, 60)}`);
     try { opts.onMessage(msg); } catch { /* never break capture */ }
   };
 
-  const scanMessages = (root: ParentNode) => {
+  const scanMessages = (root: ParentNode, historical = false) => {
     for (const sel of MESSAGE_SELECTORS) {
       const nodes = root.querySelectorAll(sel);
-      if (nodes.length) { nodes.forEach((n) => emit(n)); return; }
+      if (nodes.length) { nodes.forEach((n) => emit(n, historical)); return; }
     }
   };
 
@@ -171,10 +174,11 @@ export function createTeamsChat(opts: TeamsChatOptions): TeamsChat {
   const attach = () => {
     const found = findContainer();
     if (found && found !== container) {
+      const historical = container === null && opts.skipInitialMessages === true;
       container = found;
       observer.disconnect();
       observer.observe(container, { childList: true, subtree: true });
-      scanMessages(container);
+      scanMessages(container, historical);
       log(`chat container matched: ${matchedContainer}`);
     } else if (found) {
       scanMessages(container!);
@@ -195,7 +199,7 @@ export function createTeamsChat(opts: TeamsChatOptions): TeamsChat {
       }
       return {
         matchedContainer,
-        seen: seenHashes.size,
+        seen: seenIds.size,
         recent: recent.slice(-10),
         candidates: CONTAINER_SELECTORS.map((sel) => ({ sel, count: document.querySelectorAll(sel).length })),
         sample,
